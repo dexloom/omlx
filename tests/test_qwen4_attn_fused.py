@@ -448,6 +448,43 @@ def test_prep_matches_norms_and_mrope(rows, pos_ndim, config, dtype):
 
 
 @pytest.mark.parametrize("config", [_CONFIG, _YARN_CONFIG], ids=["default", "yarn"])
+@pytest.mark.parametrize("rank_three", [False, True])
+def test_index_prep_matches_norms_and_mrope(config, rank_three):
+    indexer = _attention(seed=9, config=config).indexer
+    mx.random.seed(17)
+    # Row magnitudes far apart make the FP32 block means round.
+    spread = 2.0 ** mx.random.randint(-20, 20, (1, 48, 1))
+    projected = (mx.random.normal((1, 48, 5 * 128)) * spread).astype(mx.bfloat16)
+    positions = _positions(40001, 48)
+    if not rank_three:
+        positions = positions[0]
+    raw = projected[..., 4 * 128 :]
+
+    want_queries = indexer._apply_rope(
+        indexer.q_layernorm(
+            projected.reshape(1, 48, 5, 128)[:, :, :4]
+        ).transpose(0, 2, 1, 3),
+        positions,
+    )
+    want_blocks = language.pool_completed_index_keys(
+        raw,
+        positions,
+        compress_ratio=4,
+        index_key_norm=indexer.k_layernorm,
+        apply_index_rope=indexer._apply_rope,
+    )
+
+    got_queries = indexer.fused_norm_rope(
+        projected, indexer.q_layernorm, positions, heads=4
+    )
+    got_blocks = indexer.fused_norm_rope(
+        raw, indexer.k_layernorm, positions[..., ::4], pool=4
+    )
+    assert _bit_equal(got_queries, want_queries)
+    assert _bit_equal(got_blocks[:, 0], want_blocks)
+
+
+@pytest.mark.parametrize("config", [_CONFIG, _YARN_CONFIG], ids=["default", "yarn"])
 def test_gathered_prefill_prep_matches_mlx_path(monkeypatch, config):
     """Prefill chunks before, across and past the QSA budget take the q/k
     norms and MRoPE from ``prep_qk``: outputs and cache equal the MLX ops'."""

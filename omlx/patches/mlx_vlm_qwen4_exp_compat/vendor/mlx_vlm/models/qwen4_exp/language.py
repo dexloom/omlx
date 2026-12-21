@@ -433,14 +433,27 @@ class _QSAIndexerCache:
 
         start_block = self._pooled_index_offset
         if start_block < complete_blocks:
-            new_pooled = pool_completed_index_keys(
-                self.index_keys,
-                self.index_position_ids,
-                compress_ratio=compress_ratio,
-                index_key_norm=index_key_norm,
-                apply_index_rope=apply_index_rope,
-                start_block=start_block,
-                stop_block=complete_blocks,
+            new_pooled = None
+            if isinstance(cache_tag, Qwen4ExpQSAIndexer):
+                raw = slice(start_block * compress_ratio, complete_blocks * compress_ratio)
+                new_pooled = cache_tag.fused_norm_rope(
+                    self._index_keys[:, raw],
+                    index_key_norm,
+                    self._index_position_ids[..., raw.start : raw.stop : compress_ratio],
+                    pool=compress_ratio,
+                )
+            new_pooled = (
+                new_pooled[:, 0]
+                if new_pooled is not None
+                else pool_completed_index_keys(
+                    self.index_keys,
+                    self.index_position_ids,
+                    compress_ratio=compress_ratio,
+                    index_key_norm=index_key_norm,
+                    apply_index_rope=apply_index_rope,
+                    start_block=start_block,
+                    stop_block=complete_blocks,
+                )
             )
             current_capacity = (
                 0
@@ -2151,6 +2164,52 @@ class Qwen4ExpQSAIndexer(nn.Module):
         rotated, _ = self.rotary_emb.apply_rotary(x, x, position_ids, unsqueeze_dim=1)
         return rotated
 
+    def fused_norm_rope(
+        self,
+        projected: mx.array,
+        norm: Qwen4ExpRMSNorm,
+        position_ids: mx.array,
+        heads: int = 1,
+        pool: int = 1,
+    ) -> Optional[mx.array]:
+        """``attn_fused.prep_index`` of batch-one index heads, or None."""
+        rotary = self.rotary_emb
+        if not (
+            projected.shape[0] == 1
+            and rotary.position_selector is not None
+            and rotary.pairing == "half_split"
+            and attn_fused.index_ready(
+                projected.dtype, self.head_dim, rotary.dim, position_ids.ndim, pool
+            )
+        ):
+            return None
+        return attn_fused.prep_index(
+            projected,
+            norm._scale(),
+            norm.eps,
+            position_ids,
+            rotary.inv_freq,
+            rotary.position_selector,
+            heads=heads,
+            head_dim=self.head_dim,
+            rotary_dim=rotary.dim,
+            pool=pool,
+            rope_scale=rotary.attention_scaling,
+        )
+
+    def rotated_queries(self, projected: mx.array, position_ids: mx.array) -> mx.array:
+        """Index queries ``[B, heads, L, D]`` of ``index_qk_proj`` rows ``[B, L, -1]``."""
+        fused = self.fused_norm_rope(
+            projected, self.q_layernorm, position_ids, heads=self.n_heads
+        )
+        if fused is not None:
+            return fused
+        batch, length, _ = projected.shape
+        query = projected.reshape(batch, length, -1, self.head_dim)[:, :, : self.n_heads]
+        return self._apply_rope(
+            self.q_layernorm(query).transpose(0, 2, 1, 3), position_ids
+        )
+
     def __call__(
         self,
         hidden_states: mx.array,
@@ -2241,10 +2300,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
             )
             return mx.concatenate(row_masks, axis=0)
 
-        qk = qk.reshape(batch, seq_len, self.n_heads + self.kv_heads, self.head_dim)
-        query = qk[:, :, : self.n_heads]
-        raw_keys = qk[:, :, self.n_heads :].squeeze(2)
-        query = self.q_layernorm(query).transpose(0, 2, 1, 3)
+        raw_keys = qk[..., self.n_heads * self.head_dim :]
 
         if cache is not None:
             raw_keys, full_position_ids = cache.update_indexer(raw_keys, position_ids)
@@ -2261,7 +2317,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
         if max_complete_blocks <= self.block_topk:
             return None
 
-        query = self._apply_rope(query, position_ids)
+        query = self.rotated_queries(qk, position_ids)
         if cache is not None and hasattr(cache, "pooled_indexer_keys"):
             pooled_keys = cache.pooled_indexer_keys(
                 self.compress_ratio,
@@ -2811,23 +2867,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             q_proj_output, new_keys, new_values, cache, rotary_position_ids, None, None
         )
 
-        projected = self.indexer.index_qk_proj(x).reshape(
-            batch,
-            length,
-            self.indexer.n_heads + self.indexer.kv_heads,
-            self.indexer.head_dim,
+        projected = self.indexer.index_qk_proj(x)
+        cache.update_indexer(
+            projected[..., self.indexer.n_heads * self.indexer.head_dim :],
+            text_position_ids,
         )
-        index_queries = self.indexer.q_layernorm(
-            projected[:, :, : self.indexer.n_heads]
-        ).transpose(0, 2, 1, 3)
-        raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
-        cache.update_indexer(raw_index_keys, text_position_ids)
         pooled_index_keys = self._singleton_pooled_keys(
             cache, self.indexer.compress_ratio
         )
-        index_queries = self.indexer._apply_rope(
-            index_queries,
-            text_position_ids,
+        index_queries = self.indexer.rotated_queries(
+            projected, text_position_ids
         ).transpose(0, 2, 1, 3)
 
         quantized_cache = isinstance(
@@ -2915,32 +2964,45 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """
 
         batch, length, _ = x.shape
-        q_proj_output, new_keys, new_values = _target_verify_linears(
-            (self.q_proj, self.k_proj, self.v_proj), x
-        )
         past_len = (
             cache._idx if isinstance(cache, BatchQSAQuantizedKVCache) else cache.offset
         )
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, new_keys, new_values, cache, rotary_position_ids, None, None
+        # One launch for the four projections and one for the q/k norms and
+        # MRoPE when attn_fused serves the layout (same bits).
+        fused = 2 <= length <= attn_fused.MAX_ROWS and self._fused_projections_ready(
+            x, position_ids
         )
-
-        projected = _target_verify_linear(self.indexer.index_qk_proj, x).reshape(
-            batch,
-            length,
-            self.indexer.n_heads + self.indexer.kv_heads,
-            self.indexer.head_dim,
-        )
-        index_queries = self.indexer.q_layernorm(
-            projected[:, :, : self.indexer.n_heads]
-        ).transpose(0, 2, 1, 3)
-        raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
-        index_queries = self.indexer._apply_rope(
-            index_queries,
-            text_position_ids,
+        if fused:
+            q_out, projected, v_out, queries, new_keys, _ = self._fused_prologue(
+                x, past_len, position_ids
+            )
+            new_values = v_out.reshape(
+                batch, length, self.num_key_value_heads, -1
+            ).transpose(0, 2, 1, 3)
+            keys, values = cache.update_and_fetch(new_keys, new_values)
+            gate = q_out.reshape(length, self.num_attention_heads, 2, -1)[
+                :, :, 1
+            ].reshape(batch, length, -1)
+        else:
+            q_proj_output, new_keys, new_values = _target_verify_linears(
+                (self.q_proj, self.k_proj, self.v_proj), x
+            )
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_proj_output,
+                new_keys,
+                new_values,
+                cache,
+                rotary_position_ids,
+                None,
+                None,
+            )
+            projected = _target_verify_linear(self.indexer.index_qk_proj, x)
+        raw_index_keys = projected[..., self.indexer.n_heads * self.indexer.head_dim :]
+        index_queries = self.indexer.rotated_queries(
+            projected, text_position_ids
         ).transpose(0, 2, 1, 3)
 
         ratio = self.indexer.compress_ratio
@@ -2993,7 +3055,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
         output = output.reshape(batch, length, -1)
-        return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
+        output = output * mx.sigmoid(gate)
+        if fused:
+            return self._fused_output(output, length)
+        return _target_verify_linear(self.o_proj, output)
 
     def _row_exact_masked_verify_eligible(
         self,
@@ -3069,14 +3134,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 else indexer._default_position_ids(batch, past_len, length)
             )
         # The indexer half of ``indexer.from_projected`` for all rows.
-        projected = projected.reshape(
-            batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
+        index_queries = indexer.rotated_queries(projected, index_positions)
+        cache.update_indexer(
+            projected[..., indexer.n_heads * indexer.head_dim :], index_positions
         )
-        index_queries = indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(
-            0, 2, 1, 3
-        )
-        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
-        index_queries = indexer._apply_rope(index_queries, index_positions)
         raw_pooled_keys = cache.pooled_indexer_keys(
             indexer.compress_ratio,
             indexer.k_layernorm,
