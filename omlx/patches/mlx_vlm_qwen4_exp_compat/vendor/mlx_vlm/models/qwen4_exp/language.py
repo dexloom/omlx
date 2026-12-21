@@ -62,12 +62,12 @@ from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
     _gather_dequant_q8_kv_rows,
-    _portable_indexer_head_scores,
     _select_per_thread,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
     contiguous_causal_gathered_qsa_decode,
+    contiguous_causal_gathered_qsa_decode_rows,
     decode_block_selection_mask,
     decode_block_selection_masks_rows,
     decode_block_selection_scores_masks,
@@ -2910,8 +2910,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     ) -> mx.array:
         """Attend every verify row exactly as its serial decode step would.
 
-        A row may select only blocks completed at its position. The remaining
-        causal tail is handled by the singleton decode path.
+        Rows below the block crossover run one dense SDPA each. The others
+        select among the blocks completed at their position and share gathers.
         """
 
         batch, length, _ = x.shape
@@ -2949,66 +2949,49 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
         kv_group_size = cache.group_size if quantized_cache else None
         kv_bits = cache.bits if quantized_cache else None
-        grouped_scores = None
-        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
-            cache.update_indexer(raw_index_keys, text_position_ids)
-            bank = self._singleton_pooled_keys(cache, ratio)
-            grouped_scores = _portable_indexer_head_scores(
-                index_queries, bank, self.indexer.head_dim
-            )
+        cache.update_indexer(raw_index_keys, text_position_ids)
+        first_sparse = (self.indexer.block_topk + 1) * ratio - 1 - past_len
+        dense_rows = min(length, max(0, first_sparse))
 
         outputs = []
-        for row in range(length):
+        for row in range(dense_rows):
             key_tokens = past_len + row + 1
-            # A decode step's query is a contiguous [1, H, 1, D] array; the
-            # native decode SDPA accepts only that layout.
-            row_queries = mx.contiguous(queries[:, :, row : row + 1])
-            if grouped_scores is None:
-                cache.update_indexer(
-                    raw_index_keys[:, row : row + 1],
-                    text_position_ids[..., row : row + 1],
-                )
             if quantized_cache:
                 row_keys = tuple(p[..., :key_tokens, :] for p in keys)
                 row_values = tuple(p[..., :key_tokens, :] for p in values)
             else:
                 row_keys = keys[..., :key_tokens, :]
                 row_values = values[..., :key_tokens, :]
-            if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
-                row_scores = None
-                if grouped_scores is None:
-                    pooled_index_keys = self._singleton_pooled_keys(cache, ratio)
-                else:
-                    complete = key_tokens // ratio
-                    pooled_index_keys = bank[:, :complete]
-                    row_scores = grouped_scores[:, row : row + 1, :, :complete]
-                output = contiguous_causal_gathered_qsa_decode(
-                    row_queries,
-                    row_keys,
-                    row_values,
-                    mx.contiguous(index_queries[:, row : row + 1]),
-                    pooled_index_keys,
-                    num_query_heads=self.num_attention_heads,
-                    num_key_value_heads=self.num_key_value_heads,
-                    head_dim=self.head_dim,
-                    indexer_head_dim=self.indexer.head_dim,
-                    compress_ratio=self.indexer.compress_ratio,
-                    token_budget=self.indexer.token_budget,
-                    head_scores=row_scores,
-                    kv_group_size=kv_group_size,
-                    kv_bits=kv_bits,
-                )
-            else:
-                output = q35_language.scaled_dot_product_attention(
-                    row_queries,
+            outputs.append(
+                q35_language.scaled_dot_product_attention(
+                    # A decode step's query is a contiguous [1, H, 1, D] array;
+                    # the native decode SDPA accepts only that layout.
+                    mx.contiguous(queries[:, :, row : row + 1]),
                     row_keys,
                     row_values,
                     cache=cache,
                     scale=self.scale,
                     mask=None,
                 ).transpose(0, 2, 1, 3)
-            outputs.append(output)
-        output = outputs[0] if length == 1 else mx.concatenate(outputs, axis=1)
+            )
+        if dense_rows < length:
+            outputs.append(
+                contiguous_causal_gathered_qsa_decode_rows(
+                    queries[:, :, dense_rows:],
+                    keys,
+                    values,
+                    index_queries[:, dense_rows:],
+                    self._singleton_pooled_keys(cache, ratio),
+                    num_key_value_heads=self.num_key_value_heads,
+                    head_dim=self.head_dim,
+                    indexer_head_dim=self.indexer.head_dim,
+                    compress_ratio=ratio,
+                    token_budget=self.indexer.token_budget,
+                    kv_group_size=kv_group_size,
+                    kv_bits=kv_bits,
+                )
+            )
+        output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
         output = output.reshape(batch, length, -1)
         return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
 

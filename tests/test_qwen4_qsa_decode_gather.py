@@ -1209,6 +1209,36 @@ def test_gathered_decode_tokens_match_the_argpartition_path(key_len, kind):
     assert mx.array_equal(actual, expected).item()
 
 
+@pytest.mark.parametrize("past_len", [2051, 4096, 32767])
+@pytest.mark.parametrize("kind", ["normal", "cutoff_ties", "specials"])
+def test_gathered_verify_tokens_match_the_argpartition_path(past_len, kind):
+    rows = 6
+    blocks = (past_len + rows) // RATIO
+    head_scores = mx.concatenate(
+        [
+            mx.array(_head_scores(blocks, kind, past_len + row).reshape(1, 1, 4, blocks))
+            for row in range(rows)
+        ],
+        axis=1,
+    )
+
+    actual = qsa_fast.decode_block_selection_tokens_rows(
+        head_scores.swapaxes(1, 2),
+        head_dim=HEAD_DIM,
+        past_len=past_len,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+    )
+
+    _require_selection(actual)
+    for row in range(rows):
+        key_len = past_len + row + 1
+        expected = _official_gathered_tokens(
+            head_scores[:, row : row + 1, :, : key_len // RATIO], key_len
+        )
+        assert mx.array_equal(actual[row : row + 1, : expected.shape[1]], expected).item()
+
+
 # Batched decode and verify. Every row keeps its completed-block bank across
 # steps (bit-identical to fresh per-row caches), and batched decode steps and
 # verify windows attend only each query's selected K/V (close to the dense

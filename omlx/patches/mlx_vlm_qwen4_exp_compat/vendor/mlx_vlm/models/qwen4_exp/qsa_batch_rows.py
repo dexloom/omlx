@@ -95,14 +95,6 @@ _SELECT_PROLOGUE = r"""
 """
 
 
-def _select_source() -> str:
-    epilogue = qsa_fast._DECODE_SELECT_TOKENS_EPILOGUE
-    for old, new in (("tokens[", "toks["), ("uint(tail_in[0])", "tail")):
-        assert old in epilogue
-        epilogue = epilogue.replace(old, new)
-    return _SELECT_PROLOGUE + qsa_fast._DECODE_SELECT_RADIX_CORE + epilogue
-
-
 _ATTEND_SOURCE = r"""
     // TG (kv head, row, part), 32 x GQA threads: simdgroup g is query head
     // kvh * GQA + g, lane owns D/32 dims. Row (b, l) reads its sequence's K/V
@@ -303,7 +295,9 @@ def batched_rows_attention(
         "omlx_qwen4_qsa_batch_rows_select",
         ["block_scores", "meta"],
         ["tokens"],
-        _select_source(),
+        _SELECT_PROLOGUE
+        + qsa_fast._DECODE_SELECT_RADIX_CORE
+        + qsa_fast._DECODE_SELECT_TOKENS_EPILOGUE,
         header=qsa_fast._DECODE_SELECT_HEADER,
     )(
         inputs=[scores, mx.array(meta, dtype=mx.int32)],
