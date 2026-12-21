@@ -121,9 +121,9 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
-# M3 Ultra (80 cores, oQ4e shapes): the fold wins up to eight rows; past them
-# windows run the routing launch and pair the rows that share an expert.
-_G15D_TOPK_FOLD_MAX_ROWS = 8
+# M3 Ultra (80 cores, oQ4e shapes): pairing the rows that share an expert beats
+# the unpaired window launch from nine rows up.
+_G15D_PAIR_MIN_ROWS = 9
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
@@ -1419,8 +1419,9 @@ def routed_decode(plan: _Plan, x, indices, scores, shared=None, gate=None):
 
 
 def _topk_folds(plan: _Plan, logits) -> bool:
-    max_rows = _G15D_TOPK_FOLD_MAX_ROWS if _is_g15d() else _TOPK_FOLD_MAX_ROWS
-    return plan.topk_kernel is not None and softmax_topk_eligible(logits, max_rows)
+    return plan.topk_kernel is not None and softmax_topk_eligible(
+        logits, _TOPK_FOLD_MAX_ROWS
+    )
 
 
 def _gate_up_topk(plan: _Plan, x, logits):
@@ -1465,7 +1466,7 @@ def routed_window(plan: _Plan, x, indices, scores):
     rows = x.shape[0]
     paired = (
         _is_g15d()
-        and rows > _G15D_TOPK_FOLD_MAX_ROWS
+        and rows >= _G15D_PAIR_MIN_ROWS
         and plan.paired_gate_up_kernel is not None
     )
     kernel = plan.paired_gate_up_kernel if paired else plan.window_gate_up_kernel
