@@ -41,6 +41,7 @@ def _module(
     hidden: int = HIDDEN,
     group_size: int = 64,
     dtype=mx.bfloat16,
+    lowrank: int = LOWRANK,
 ):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual, Qwen4ExpRMSNorm
@@ -48,14 +49,14 @@ def _module(
     width = HC * hidden
     module = Qwen4ExpGatedResidual.__new__(Qwen4ExpGatedResidual)
     nn.Module.__init__(module)
-    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, LOWRANK
+    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, lowrank
     module.hc_norm = Qwen4ExpRMSNorm(width, group_size=hidden, eps=1e-6)
     module.hc_norm.weight = (mx.random.normal((width,)) * 0.05).astype(dtype)
     module.input_mix_weight_down = nn.QuantizedLinear(
-        width, LOWRANK, bias=False, group_size=group_size, bits=bits
+        width, lowrank, bias=False, group_size=group_size, bits=bits
     )
     module.input_mix_weight_up = nn.QuantizedLinear(
-        LOWRANK, width, bias=False, group_size=group_size, bits=bits
+        lowrank, width, bias=False, group_size=group_size, bits=bits
     )
     if use_combine:
         module.block_inject_weight = nn.QuantizedLinear(
@@ -1657,7 +1658,7 @@ def _row_pairs_fit(hc_fused, monkeypatch, module, rows):
     monkeypatch.setattr(hc_fused, "_pairs_preferred", lambda: True)
     monkeypatch.setattr(hc_fused, "_DECODE_V2", True)
     names = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight")
-    projections = [module[name] for name in names if name in module]
+    projections = [module.get(name) for name in names]
     return hc_fused._row_pairs(rows, module.hidden_size, LOWRANK, *projections)
 
 
@@ -1684,6 +1685,19 @@ def test_row_pair_decode_keeps_three_launch_bits(
         gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(dtype)
         for write in (None, (branch, gate)):
             _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, module, hyper, write))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("use_combine", [True, False])
+def test_staged_pair_up_keeps_one_row_bits(use_combine, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    monkeypatch.setattr(hc_fused, "_pairs_preferred", lambda: True)
+    mx.random.seed(4024)
+    module = _module(8, use_combine, hidden=2048, lowrank=256)
+    assert hc_fused._staged_pair_up(4, 256, module.input_mix_weight_up)
+    hyper = (mx.random.normal((1, 4, HC * 2048)) * 2).astype(mx.bfloat16)
+    _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, module, hyper, None))
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
@@ -1728,7 +1742,7 @@ def test_row_pair_decode_keeps_two_launch_fp32_sums(rows, monkeypatch):
                 "    for (int b = 0; b < nb; ++b) accs[rows[b] * K + n] = acc[b];\n"
                 "    const float2 gate = 1.0f / (1.0f + metal::exp(-acc));\n",
             ),
-            [],
+            [("NO", 256)],
             (256, HIDDEN // 64, (rows + 1) // 2),
         ),
     ):

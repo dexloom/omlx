@@ -21,8 +21,8 @@ instead fall back to MLX for the process after a failure or a bitwise
 mismatch on first use. Later evaluation errors propagate.
 Where the geometry allows, small decode batches take two launches in place of
 the three-launch kernels (norm, down/inject, up/mix); both produce the same bits.
-On the M3 Ultra, five or more rows with 8-bit projections take two launches that
-compute two rows per threadgroup, also with the same bits.
+On the M3 Ultra, five or more rows with 8-bit projections (four in the up
+projection) are computed two per threadgroup, also with the same bits.
 """
 
 from __future__ import annotations
@@ -660,20 +660,23 @@ _PAIR_WRITE_DOWN_SOURCE = _PAIR_DOWN_TEMPLATE.replace(
     "    // LOAD\n", _PAIR_WRITE_LOAD
 ).replace("// WRITE\n", "y_out[at] = ys[i][b];\n")
 
-# One thread per up row, over activations and chunk sums staged as FP32.
-_PAIR_UP_SOURCE = _PAIR_ROWS + r"""
+# Threadgroup y owns the NO up rows n = s * H + y * NO / HC + h.
+_PAIR_UP_TEMPLATE = _PAIR_ROWS + r"""
     constexpr int GROUPS_R = R / GS_U;
     constexpr int NC = R / 8;
     constexpr int CPG = GS_U / 8;
     constexpr int PR = R + HC;
+    constexpr int HB = NO / HC;
     threadgroup float2 acts[R];
-    threadgroup float2 sums[NC];
     const uint t = thread_index_in_threadgroup;
-    const int h = int(threadgroup_position_in_grid.y) * 64 + int(t >> 2);
+    const int h0 = int(threadgroup_position_in_grid.y) * HB;
+    const int h = h0 + int(t >> 2);
     const int s = int(t & 3);
     const int n = s * H + h;
-    float2 xnv;
-    for (int b = 0; b < 2; ++b) xnv[b] = float(xn[rows[b] * K + n]);
+    float2 xnv = float2(0.0f);
+    if (int(t) < NO) {
+        for (int b = 0; b < 2; ++b) xnv[b] = float(xn[rows[b] * K + n]);
+    }
     for (int i = int(t); i < R; i += 256) {
         float2 v;
         for (int b = 0; b < 2; ++b) {
@@ -694,6 +697,20 @@ _PAIR_UP_SOURCE = _PAIR_ROWS + r"""
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // ACCUMULATE
+    const float2 gate = 1.0f / (1.0f + metal::exp(-acc));
+    float2 v = gate * xnv;
+    v += simd_shuffle_down(v, 1);
+    v += simd_shuffle_down(v, 2);
+    for (int b = 0; b < nb; ++b) {
+        if (s == 0) mixed[rows[b] * H + h] = T(v[b] / float(HC));
+        if (inj_thread) inj[rows[b] * HC + int(t)] = injv[b];
+    }
+"""
+
+# One thread per up row, over chunk sums staged as FP32.
+_PAIR_UP_SOURCE = _PAIR_UP_TEMPLATE.replace("    // ACCUMULATE\n", r"""
+    threadgroup float2 sums[NC];
     if (int(t) < NC) {
         float2 sum = float2(0.0f);
         for (int i = 0; i < 8; ++i) sum += acts[int(t) * 8 + i];
@@ -719,15 +736,38 @@ _PAIR_UP_SOURCE = _PAIR_ROWS + r"""
             a += 8;
         }
     }
-    const float2 gate = 1.0f / (1.0f + metal::exp(-acc));
-    float2 v = gate * xnv;
-    v += simd_shuffle_down(v, 1);
-    v += simd_shuffle_down(v, 2);
-    for (int b = 0; b < nb; ++b) {
-        if (s == 0) mixed[rows[b] * H + h] = T(v[b] / float(HC));
-        if (inj_thread) inj[rows[b] * HC + int(t)] = injv[b];
+""")
+
+# Every thread stages one chunk of its up rows, as _U2_SOURCE does.
+_PAIR_STAGED_UP_SOURCE = _PAIR_UP_TEMPLATE.replace("    // ACCUMULATE\n", r"""
+    threadgroup float2 q[NO * (NC + 1)];
+    {
+        const int c = int(t) % NC;
+        const int gq = c / CPG;
+        float2 xv[8];
+        float2 sum = float2(0.0f);
+        for (int i = 0; i < 8; ++i) {
+            xv[i] = acts[c * 8 + i];
+            sum += xv[i];
+        }
+        for (int j = int(t) / NC; j < NO; j += 256 / NC) {
+            const size_t nj = (j / HB) * H + h0 + j % HB;
+            const device uchar4* wq = (const device uchar4*)up_w + nj * (R / 4) + c * 2;
+            const float4 lo = float4(wq[0]);
+            const float4 hi = float4(wq[1]);
+            float2 m = float2(0.0f);
+            for (int i = 0; i < 4; ++i) m += xv[i] * lo[i];
+            for (int i = 0; i < 4; ++i) m += xv[4 + i] * hi[i];
+            q[j * (NC + 1) + c] = float(up_s[nj * GROUPS_R + gq]) * m
+                + sum * float(up_b[nj * GROUPS_R + gq]);
+        }
     }
-"""
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(t) >= NO) return;
+    const threadgroup float2* qp = q + (s * HB + int(t >> 2)) * (NC + 1);
+    float2 acc = float2(0.0f);
+    for (int c = 0; c < NC; ++c) acc += qp[c];
+""")
 
 
 # Prefill epilogue for one row per threadgroup:
@@ -1174,8 +1214,11 @@ def _pack_factor(bits: int) -> int:
 _V2_MAX_ROWS = 6
 _V2_UP_THREADS = 320
 _TG_MEMORY_BYTES = 32768
-# Below five rows the row-pair kernels only match the one-row threadgroups.
+# Below five rows the row-pair norm/down only matches the one-row threadgroups;
+# four rows gain from the up projection alone, below that nothing does.
 _PAIR_MIN_ROWS = 5
+_PAIR_UP_ROWS = 4
+_PAIR_STAGED_OUTPUTS = 64
 
 
 @functools.lru_cache(maxsize=None)
@@ -1192,18 +1235,30 @@ def _pairs_preferred() -> bool:
     return mx.device_info()["architecture"] == "applegpu_g15d"
 
 
-def _row_pairs(rows: int, hidden: int, lowrank: int, *projections) -> bool:
+def _row_pairs(rows: int, hidden: int, lowrank: int, down, up, inject) -> bool:
     """Whether the row-pair decode kernels apply: 8-bit projections, whole down
     blocks, and one up thread per chunk sum."""
     return (
-        _DECODE_V2
-        and rows >= _PAIR_MIN_ROWS
+        rows >= _PAIR_MIN_ROWS
+        and _DECODE_V2
         and _pairs_preferred()
         and hidden % 256 == 0
         and hidden * 4 + 64 <= _TG_MEMORY_BYTES
         and lowrank // 8 <= 256
         and lowrank % (8 * _pair_down_rps(rows)) == 0
-        and all(projection.bits == 8 for projection in projections)
+        and all(q is None or q.bits == 8 for q in (down, up, inject))
+    )
+
+
+def _staged_pair_up(rows: int, lowrank: int, up) -> bool:
+    """Whether the four-row up projection stages two rows per threadgroup."""
+    chunks = lowrank // 8
+    return (
+        rows == _PAIR_UP_ROWS
+        and _pairs_preferred()
+        and up.bits == 8
+        and 256 % chunks == 0
+        and (lowrank + _PAIR_STAGED_OUTPUTS * (chunks + 1)) * 8 <= _TG_MEMORY_BYTES
     )
 
 
@@ -1362,11 +1417,13 @@ def _kernel_pair_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dt
 
 def _kernel_pair_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: bool):
     """_kernel_up_mix's outputs, from two rows per threadgroup."""
+    staged = rows == _PAIR_UP_ROWS
+    outputs = _PAIR_STAGED_OUTPUTS if staged else 256
     return _pair_kernel(
-        "omlx_qwen4_hc_pair_up",
+        "omlx_qwen4_hc_pair_staged_up" if staged else "omlx_qwen4_hc_pair_up",
         ["xn", "parts", "up_w", "up_s", "up_b"],
         ["mixed", "inj"],
-        _PAIR_UP_SOURCE,
+        _PAIR_STAGED_UP_SOURCE if staged else _PAIR_UP_SOURCE,
     )(
         inputs=[normed, parts, up["weight"], up["scales"], up["biases"]],
         template=[
@@ -1377,8 +1434,9 @@ def _kernel_pair_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inj
             ("HC", hc),
             ("H", hidden),
             ("INJ", int(inject)),
+            ("NO", outputs),
         ],
-        grid=(256, hidden // 64, (rows + 1) // 2),
+        grid=(256, hc * hidden // outputs, (rows + 1) // 2),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, hidden), (rows, hc)],
         output_dtypes=[dtype, dtype],
@@ -1758,15 +1816,12 @@ def fused_forward(module, hyper_input, write=None):
             operands = _write_operands(hyper_input, write, hidden, hc)
             if operands is None:
                 return None
-        projections = [down, up] if inject is None else [down, up, inject]
-        pairs = _row_pairs(rows, hidden, lowrank, *projections)
+        pairs = _row_pairs(rows, hidden, lowrank, down, up, inject)
         v2 = pairs or _decode_v2(rows, hc, hidden, lowrank, up.bits, inject is not None)
         if v2:
-            norm_down, up_mix = (
-                (_kernel_pair_norm_down, _kernel_pair_up_mix)
-                if pairs
-                else (_kernel_norm_down, _kernel_up_mix)
-            )
+            pair_up = pairs or _staged_pair_up(rows, lowrank, up)
+            norm_down = _kernel_pair_norm_down if pairs else _kernel_norm_down
+            up_mix = _kernel_pair_up_mix if pair_up else _kernel_up_mix
             written, normed, parts = norm_down(
                 module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject
             )
