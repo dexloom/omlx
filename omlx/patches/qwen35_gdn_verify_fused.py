@@ -42,6 +42,7 @@ _KERNELS: dict = {}
 _MEGA_HEADS_PER_CORE = 1.5
 _PATCHED = False
 _NORM_CLASS: type | None = None
+_NORM_CLASSES: tuple[type, ...] = ()
 
 _HELPERS = """
 template <typename InT>
@@ -215,7 +216,7 @@ _NORM_GATE = """
         // Match the installed MLX float32 sigmoid arithmetic.
         float sy = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
         float sig = (g < 0) ? sy : 1 - sy;
-        InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
+        InT o = static_cast<InT>(GATE_ACT * static_cast<float>(normed));
         op[i] = o;
         part += float(o);
     }
@@ -427,7 +428,7 @@ _MEGA_BODY = """
             float g = static_cast<float>(zp[i]);
             float sy_g = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
             float sig = (g < 0) ? sy_g : 1 - sy_g;
-            InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
+            InT o = static_cast<InT>(GATE_ACT * static_cast<float>(normed));
             op[i] = o;
             part += float(o);
         }
@@ -497,8 +498,8 @@ _MEGA_REPLAY_PARTS = {
 }
 
 
-def _mega_kernel(replay: bool, eps: float):
-    key = ("mega", replay, float(eps))
+def _mega_kernel(replay: bool, eps: float, *, sigmoid: bool = False):
+    key = ("mega", replay, float(eps), bool(sigmoid))
     kernel = _KERNELS.get(key)
     if kernel is not None:
         return kernel
@@ -511,11 +512,15 @@ def _mega_kernel(replay: bool, eps: float):
         inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
         outputs.append("state_out")
     inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
-    body = body.replace("SIGMOID_EXP", _sigmoid_exp()).replace(
-        "EPS", f"{float(eps)!r}f"
+    gate_act = "sig" if sigmoid else "(g * sig)"
+    body = (
+        body.replace("SIGMOID_EXP", _sigmoid_exp())
+        .replace("GATE_ACT", gate_act)
+        .replace("EPS", f"{float(eps)!r}f")
     )
     name = (
         "omlx_gdn_verify_mega"
+        + ("_sig" if sigmoid else "")
         + ("_replay" if replay else "")
         + "_eps"
         + f"{eps:.0e}".replace("-", "m")
@@ -531,17 +536,21 @@ def _mega_kernel(replay: bool, eps: float):
     return kernel
 
 
-def _norm_gate_kernel(eps: float):
-    key = ("norm_gate", float(eps))
+def _norm_gate_kernel(eps: float, *, sigmoid: bool = False):
+    key = ("norm_gate", float(eps), bool(sigmoid))
     kernel = _KERNELS.get(key)
     if kernel is None:
+        gate_act = "sig" if sigmoid else "(g * sig)"
         kernel = mx.fast.metal_kernel(
-            name="omlx_gdn_norm_gate_eps" + f"{eps:.0e}".replace("-", "m"),
+            name="omlx_gdn_norm_gate"
+            + ("_sig" if sigmoid else "")
+            + "_eps"
+            + f"{eps:.0e}".replace("-", "m"),
             input_names=["y", "z", "norm_w"],
             output_names=["out", "xs"],
-            source=_NORM_GATE.replace("EPS", f"{float(eps)!r}f").replace(
-                "SIGMOID_EXP", _sigmoid_exp()
-            ),
+            source=_NORM_GATE.replace("EPS", f"{float(eps)!r}f")
+            .replace("SIGMOID_EXP", _sigmoid_exp())
+            .replace("GATE_ACT", gate_act),
         )
         _KERNELS[key] = kernel
     return kernel
@@ -578,11 +587,30 @@ def replay_eligible(layer, q, cache, length) -> bool:
     )
 
 
+def _norm_uses_sigmoid(norm) -> bool:
+    return getattr(norm, "activation", "silu") == "sigmoid"
+
+
+def _norm_supported(norm) -> bool:
+    if _NORM_CLASS is not None and isinstance(norm, _NORM_CLASS):
+        return getattr(norm, "activation", "silu") in ("silu", "sigmoid")
+    if _NORM_CLASSES and isinstance(norm, _NORM_CLASSES):
+        return getattr(norm, "activation", "silu") in ("silu", "sigmoid")
+    # Qwen4ExpRMSNormGated may be exposed after apply_arrays_cache_replay_patch().
+    cls = type(norm)
+    if (
+        cls.__name__ == "Qwen4ExpRMSNormGated"
+        and cls.__module__ == "mlx_vlm.models.qwen4_exp.language"
+    ):
+        return getattr(norm, "activation", "silu") in ("silu", "sigmoid")
+    return False
+
+
 def fused_eligible(layer, q, cache, length) -> bool:
     """A replayable block whose stock norm the fused kernel also computes."""
     return (
         replay_eligible(layer, q, cache, length)
-        and isinstance(layer.norm, _NORM_CLASS)
+        and _norm_supported(layer.norm)
         and layer.norm.weight.dtype == q.dtype
         and _sigmoid_exp() is not None
     )
@@ -644,13 +672,14 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         template.append(("P", rows[0].shape[1]))
         output_shapes.append(base.shape)
         output_dtypes.append(mx.float32)
+    sigmoid = _norm_uses_sigmoid(layer.norm)
     if (
         length <= 16
         and get_apple_gpu_generation() >= 17
         and batch * geo["Hv"] >= _MEGA_HEADS_PER_CORE * gpu_cores()
     ):
         width = geo["Hv"] * geo["Dv"]
-        out, sums, *final = _mega_kernel(replay, layer.norm.eps)(
+        out, sums, *final = _mega_kernel(replay, layer.norm.eps, sigmoid=sigmoid)(
             inputs=inputs + [q, k, v, a, b, z, layer.norm.weight],
             template=template,
             grid=(32, 8, batch * geo["Hv"]),
@@ -674,7 +703,7 @@ def verify_block(layer, cache, q, k, v, a, b, z):
     )
     rows_total = batch * length * geo["Hv"]
     width = geo["Hv"] * geo["Dv"]
-    out, sums = _norm_gate_kernel(layer.norm.eps)(
+    out, sums = _norm_gate_kernel(layer.norm.eps, sigmoid=sigmoid)(
         inputs=[outs[0], z, layer.norm.weight],
         template=[("InT", q.dtype)],
         grid=(32, rows_total, 1),
@@ -787,11 +816,19 @@ def _commit_deferred(cache, index, record, lengths):
 def apply_arrays_cache_replay_patch() -> bool:
     """Teach ArraysCache transactions the ``replay``, ``window_pair`` and
     ``deferred`` kinds."""
-    global _PATCHED, _NORM_CLASS
+    global _PATCHED, _NORM_CLASS, _NORM_CLASSES
     if _PATCHED:
         return True
     from mlx_vlm.models.cache import ArraysCache
     from mlx_vlm.models.qwen3_5.language import Qwen3_5RMSNormGated
+
+    norm_classes: list[type] = [Qwen3_5RMSNormGated]
+    try:
+        from mlx_vlm.models.qwen4_exp.language import Qwen4ExpRMSNormGated
+
+        norm_classes.append(Qwen4ExpRMSNormGated)
+    except ImportError:
+        pass
 
     orig_recorded = ArraysCache._recorded_length
     orig_commit = ArraysCache.commit_speculation
@@ -832,6 +869,7 @@ def apply_arrays_cache_replay_patch() -> bool:
     ArraysCache._recorded_length = _recorded_length
     ArraysCache.commit_speculation = commit_speculation
     _NORM_CLASS = Qwen3_5RMSNormGated
+    _NORM_CLASSES = tuple(norm_classes)
     _PATCHED = True
     logger.info("GDN verify replay commit patch applied")
     return True

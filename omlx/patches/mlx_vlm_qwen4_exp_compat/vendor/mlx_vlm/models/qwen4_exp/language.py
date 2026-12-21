@@ -2005,9 +2005,16 @@ def _fused_tile(rows: int) -> tuple[int, int, bool]:
     grouped projection and ``o_proj`` launches; every tile gives each row its
     one-row bits. One row keeps stock ``qmv_fast``'s rolled loop with half its
     columns per simdgroup (more threadgroups stream the weights); verify rows
-    take the unrolled tile inside ``unrolled_tile_ok``."""
+    share each decoded weight block across up to 4 (or 5) rows inside
+    ``unrolled_tile_ok``."""
     if rows == 1:
         return 1, 2, False
+    if rows % 4 == 0:
+        return 4, 4, True
+    if rows % 3 == 0:
+        return 3, 4, True
+    if rows == 5:
+        return 5, 2, True
     return (2, 4, True) if rows % 2 == 0 else (1, 4, True)
 
 

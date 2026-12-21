@@ -41,12 +41,14 @@ _BITS = (2, 3, 4, 5, 6, 8)
 _RPS = 4
 # Verify projections run in a dependent chain, so latency wins: below this
 # many tiles every row gets its own threadgroups (rows of a tile are adjacent
-# in the grid and hit cache); wider outputs (the vocabulary head) share each
-# weight pass between rows, up to this many per-lane input values.
-_SHARED_ROWS_MIN_TILES = 2048
+# in the grid and hit cache); wider outputs (N >= 2048, e.g. attention, GDN,
+# MTP, and the vocabulary head) share each weight pass between rows, up to this
+# many per-lane input values.
+_SHARED_ROWS_MIN_TILES = 256
 _ROW_VALUES_BUDGET = 32
-# Padding a partial row tile pays for large 8-bit weight streams. Smaller
-# matrices and 4/5/6-bit unpackers are faster with the existing divisor tile.
+# Padding a partial row tile pays for large 6/8-bit weight streams (e.g. lm_head
+# at prime verify lengths like M=5, 7). Smaller matrices and 4/5-bit unpackers
+# are faster with the existing divisor tile.
 _PADDED_ROWS_MIN_WEIGHT_BYTES = 128 * 1024 * 1024
 
 # Per row this is qmv_fast_impl (FAST) or qmv_impl, exactly as
@@ -491,11 +493,19 @@ def _launch_geometry(
     )
     if (
         rows_per_group == 1
-        and bits == 8
+        and bits in (6, 8)
         and fast
         and n * k >= _PADDED_ROWS_MIN_WEIGHT_BYTES
     ):
-        rows_per_group = min(rows, limit)
+        # Pick the tile size <= limit with the fewest total padded rows (ties
+        # favor larger rows_per_group for fewer weight passes, e.g. M=5 -> 3
+        # gives 6 padded rows vs 8; M=7 -> 4 gives 8 padded rows vs 9).
+        candidates = range(2, min(rows, limit) + 1)
+        rows_per_group = min(
+            candidates,
+            key=lambda d: (((rows + d - 1) // d) * d, -d),
+            default=1,
+        )
     return rows_per_group, _RPS
 
 
@@ -710,19 +720,38 @@ def _group_plan(linears, x: mx.array, rows: int, geometry=None) -> _GroupPlan | 
             )
         )
         plan = _GroupPlan(linears, x, rows, geometry) if grouped else None
-        if plan is not None and geometry is not None and geometry[2]:
+        if plan is not None:
             k = int(x.shape[-1])
-            shape = (
-                "group", int(first.bits), int(first.group_size), fast[0], k,
-                tuple(int(linear.weight.shape[0]) for linear in linears),
-                rows, geometry[0], geometry[1], x.dtype,
+            want_unrolled = (
+                geometry[2]
+                if geometry is not None
+                else (
+                    fast[0]
+                    and plan.template[-2][1] > 1
+                    and unrolled_tile_ok(int(first.bits), plan.template[-1][1], plan.template[-2][1])
+                )
             )
-            weights = [(linear.weight, linear.scales, linear.biases) for linear in linears]
-            if not unrolled_tile_verified(
-                shape, lambda probe: plan.launch(linears, probe), weights,
-                int(first.bits), int(first.group_size), rows, k, x.dtype,
-            ):
-                plan = _GroupPlan(linears, x, rows, (geometry[0], geometry[1], False))
+            if want_unrolled:
+                rpg = plan.template[-2][1]
+                rps = plan.template[-1][1]
+                candidate = (
+                    plan
+                    if geometry is not None
+                    else _GroupPlan(linears, x, rows, (rpg, rps, True))
+                )
+                shape = (
+                    "group", int(first.bits), int(first.group_size), fast[0], k,
+                    tuple(int(linear.weight.shape[0]) for linear in linears),
+                    rows, rpg, rps, x.dtype,
+                )
+                weights = [(linear.weight, linear.scales, linear.biases) for linear in linears]
+                if unrolled_tile_verified(
+                    shape, lambda probe: candidate.launch(linears, probe), weights,
+                    int(first.bits), int(first.group_size), rows, k, x.dtype,
+                ):
+                    plan = candidate
+                elif geometry is not None:
+                    plan = _GroupPlan(linears, x, rows, (rpg, rps, False))
         plans[key] = plan
     return plans[key]
 
