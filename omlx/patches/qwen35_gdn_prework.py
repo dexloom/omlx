@@ -43,6 +43,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..custom_kernels.gpu_class import is_m3_ultra
 from ..lora_adapters import LoRALinear, lora_base
 from ..oqh.trellis import TrellisLinear
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
@@ -1871,13 +1872,9 @@ def _qwen4_verify_out_tile(rows):
     return _QWEN4_VERIFY_OUT_TILES.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
-def _is_g15d() -> bool:
-    return mx.device_info().get("architecture") == "applegpu_g15d"
-
-
 def _qwen4_verify_out_tile_8bit(rows):
     tiles = (
-        _QWEN4_VERIFY_OUT_TILES_8BIT_G15D if _is_g15d() else _QWEN4_VERIFY_OUT_TILES_8BIT
+        _QWEN4_VERIFY_OUT_TILES_8BIT_G15D if is_m3_ultra() else _QWEN4_VERIFY_OUT_TILES_8BIT
     )
     return tiles.get(rows) or _qwen4_verify_out_geometry(rows)
 

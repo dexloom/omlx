@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GPU classes that prefill kernels are tuned for."""
+"""GPU classes that kernels are tuned for."""
 
 import functools
 

@@ -308,7 +308,7 @@ def test_top8_window_and_batched_rows_equal_one_token_decode(
     """Qwen3.5/3.6-35B-A3B oQ layout (hidden 2048, intermediate 512, top-8):
     verify windows and batched decode rows equal the fused one-token decode
     of each row, on the M3 Ultra launches and the others."""
-    monkeypatch.setattr(routed, "_is_g15d", lambda: g15d)
+    monkeypatch.setattr(routed, "is_m3_ultra", lambda: g15d)
     hidden = 2048
     block = _block(4, bits=4, hidden=hidden, inter=512, top_k=8, dtype=dtype)
     for rows in (1, 3, 4, 8, 9, 16):

@@ -88,6 +88,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..custom_kernels.gpu_class import is_m3_ultra
 from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
@@ -126,11 +127,6 @@ _TOPK_FOLD_MAX_ROWS = 3
 _G15D_PAIR_MIN_ROWS = 9
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
-
-
-@cache
-def _is_g15d() -> bool:
-    return mx.device_info().get("architecture") == "applegpu_g15d"
 
 
 def _down_rows(rows: int) -> int:
@@ -1465,7 +1461,7 @@ def routed_window(plan: _Plan, x, indices, scores):
     runs the one-token arithmetic on its own routing. Needs a folded plan."""
     rows = x.shape[0]
     paired = (
-        _is_g15d()
+        is_m3_ultra()
         and rows >= _G15D_PAIR_MIN_ROWS
         and plan.paired_gate_up_kernel is not None
     )

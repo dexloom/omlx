@@ -36,6 +36,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.custom_kernels.gpu_class import is_m3_ultra
 from omlx.patches import live_rows
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 
@@ -1229,19 +1230,13 @@ def _gpu_class() -> str:
         return ""
 
 
-@functools.cache
-def _pairs_preferred() -> bool:
-    # Measured on the M3 Ultra only.
-    return mx.device_info()["architecture"] == "applegpu_g15d"
-
-
 def _row_pairs(rows: int, hidden: int, lowrank: int, down, up, inject) -> bool:
     """Whether the row-pair decode kernels apply: 8-bit projections, whole down
     blocks, and one up thread per chunk sum."""
     return (
         rows >= _PAIR_MIN_ROWS
         and _DECODE_V2
-        and _pairs_preferred()
+        and is_m3_ultra()
         and hidden % 256 == 0
         and hidden * 4 + 64 <= _TG_MEMORY_BYTES
         and lowrank // 8 <= 256
@@ -1255,7 +1250,7 @@ def _staged_pair_up(rows: int, lowrank: int, up) -> bool:
     chunks = lowrank // 8
     return (
         rows == _PAIR_UP_ROWS
-        and _pairs_preferred()
+        and is_m3_ultra()
         and up.bits == 8
         and 256 % chunks == 0
         and (lowrank + _PAIR_STAGED_OUTPUTS * (chunks + 1)) * 8 <= _TG_MEMORY_BYTES

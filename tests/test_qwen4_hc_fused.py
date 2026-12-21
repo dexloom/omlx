@@ -1655,7 +1655,7 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
 
 
 def _row_pairs_fit(hc_fused, monkeypatch, module, rows):
-    monkeypatch.setattr(hc_fused, "_pairs_preferred", lambda: True)
+    monkeypatch.setattr(hc_fused, "is_m3_ultra", lambda: True)
     monkeypatch.setattr(hc_fused, "_DECODE_V2", True)
     names = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight")
     projections = [module.get(name) for name in names]
@@ -1692,7 +1692,7 @@ def test_row_pair_decode_keeps_three_launch_bits(
 def test_staged_pair_up_keeps_one_row_bits(use_combine, monkeypatch):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
-    monkeypatch.setattr(hc_fused, "_pairs_preferred", lambda: True)
+    monkeypatch.setattr(hc_fused, "is_m3_ultra", lambda: True)
     mx.random.seed(4024)
     module = _module(8, use_combine, hidden=2048, lowrank=256)
     assert hc_fused._staged_pair_up(4, 256, module.input_mix_weight_up)
