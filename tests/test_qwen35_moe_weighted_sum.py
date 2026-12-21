@@ -7,8 +7,10 @@ import concurrent.futures
 import types
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 
+from omlx.custom_kernels.gpu_class import is_m3_ultra
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 
@@ -198,3 +200,63 @@ def test_qwen3_moe_patch_matches_stock_and_skips_decode(monkeypatch, top_k):
     y_decode = block(x[:, :1])
     mx.eval(y_decode)
     assert calls["count"] == 0
+
+
+def _quantized_switch(dtype, group_size):
+    from mlx_lm.models import qwen3_moe
+
+    from omlx.patches.qwen35_moe_gate_up import _fuse_one
+
+    mx.random.seed(group_size)
+    args = types.SimpleNamespace(
+        hidden_size=256,
+        moe_intermediate_size=128,
+        num_experts=37,
+        num_experts_per_tok=8,
+        norm_topk_prob=True,
+    )
+    block = qwen3_moe.Qwen3MoeSparseMoeBlock(args)
+    block.set_dtype(dtype)
+    nn.quantize(block.switch_mlp, group_size=group_size, bits=4)
+    _fuse_one(block.switch_mlp)
+    block.eval()
+    return block.switch_mlp
+
+
+@pytest.mark.skipif(not is_m3_ultra(), reason="M3 Ultra GPU required")
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_ragged_tiles_are_bit_identical_to_sorted_gather(
+    monkeypatch, dtype, group_size
+):
+    import omlx.patches.qwen35_moe_weighted_sum as patch
+    from omlx.custom_kernels.quant_matmul import fast
+
+    if not fast.has_symbol("moe_weighted_sum"):
+        pytest.skip("moe_weighted_sum native kernel unavailable")
+
+    switch = _quantized_switch(dtype, group_size)
+    tokens = 1031
+    x = mx.random.normal((1, tokens, 256)).astype(dtype)
+    # Cubing skews the routes: some experts get no rows and some get hundreds.
+    routes = (mx.random.uniform(shape=(1, tokens, 8)) ** 3 * 36).astype(mx.uint32)
+    scores = mx.random.uniform(shape=routes.shape).astype(dtype)
+
+    calls = []
+    ragged_qmm = patch.ragged_qmm
+
+    def spy(*args):
+        calls.append(args)
+        return ragged_qmm(*args)
+
+    monkeypatch.setattr(patch, "ragged_qmm", spy)
+    got = patch._native_switch_weighted_sum(
+        switch, x, routes, scores, fast.moe_weighted_sum
+    )
+    monkeypatch.setattr(patch, "supports", lambda proj, dtype: False)
+    stock = patch._native_switch_weighted_sum(
+        switch, x, routes, scores, fast.moe_weighted_sum
+    )
+    assert len(calls) == 2
+    assert got.shape == (1, tokens, 256)
+    assert mx.array_equal(got.view(mx.uint16), stock.view(mx.uint16)).item()

@@ -16,13 +16,14 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
+from omlx.custom_kernels.gpu_class import is_m3_ultra
 from omlx.patches import live_rows
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
 )
 
-from . import qsa_nax
+from . import qsa_nax, qsa_simd
 
 IndexKeyNorm = Callable[[mx.array], mx.array]
 IndexRoPE = Callable[[mx.array, mx.array], mx.array]
@@ -1838,23 +1839,28 @@ def _native_sparse_gqa_attention(
         ):
             _NATIVE_QSA_MAIN_DISABLED = True
             return None
-        native_blocks = mx.contiguous(selected_blocks.astype(mx.uint32)[:, None])
-        output = fast.sparse_gqa_attention(
-            queries,
-            keys,
-            values,
-            native_blocks,
-            queries.shape[-1] ** -0.5,
-            q_offset,
-            key_tile=64,
-            dimension_tile=64,
-        )
+        if queries.shape[1] == qsa_simd.QUERY_HEADS and is_m3_ultra():
+            output = qsa_simd.sparse_gqa_attention(
+                queries, keys, values, selected_blocks, q_offset=q_offset
+            )
+        else:
+            native_blocks = mx.contiguous(selected_blocks.astype(mx.uint32)[:, None])
+            output = fast.sparse_gqa_attention(
+                queries,
+                keys,
+                values,
+                native_blocks,
+                queries.shape[-1] ** -0.5,
+                q_offset,
+                key_tile=64,
+                dimension_tile=64,
+            ).transpose(0, 2, 1, 3)
         if not _NATIVE_QSA_MAIN_PROVEN:
             # Prove the rebuilt extension and Metal pipeline before the lazy
             # graph advances cache state past a point where fallback is safe.
             mx.eval(output)
             _NATIVE_QSA_MAIN_PROVEN = True
-        return output.transpose(0, 2, 1, 3)
+        return output
     except Exception:
         _NATIVE_QSA_MAIN_DISABLED = True
         return None
