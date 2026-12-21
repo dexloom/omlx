@@ -1856,6 +1856,7 @@ _QWEN4_VERIFY_OUT_TILES_8BIT = {
     12: (4, 4),
     16: (4, 4),
 }
+_QWEN4_VERIFY_OUT_TILES_8BIT_G15D = {**_QWEN4_VERIFY_OUT_TILES_8BIT, 3: (1, 3)}
 
 
 def _qwen4_verify_in_tile(rows):
@@ -1870,8 +1871,15 @@ def _qwen4_verify_out_tile(rows):
     return _QWEN4_VERIFY_OUT_TILES.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
+def _is_g15d() -> bool:
+    return mx.device_info().get("architecture") == "applegpu_g15d"
+
+
 def _qwen4_verify_out_tile_8bit(rows):
-    return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
+    tiles = (
+        _QWEN4_VERIFY_OUT_TILES_8BIT_G15D if _is_g15d() else _QWEN4_VERIFY_OUT_TILES_8BIT
+    )
+    return tiles.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
 @functools.cache
