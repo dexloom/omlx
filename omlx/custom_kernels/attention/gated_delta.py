@@ -4,9 +4,10 @@
 
 The default production path is ``gated_delta_pipelined``: the exact
 sequential recurrence used by mlx-lm with 8 lanes per value row, 16-row
-threadgroups and a software-pipelined, unrolled 12-token block. Layouts it
-does not cover fall back to ``gated_delta_blocked_seq`` (the same recurrence
-with threadgroup-staged q/k/v blocks and register-resident state).
+threadgroups (32 on the M3 Ultra) and a software-pipelined, unrolled
+12-token block. Layouts it does not cover fall back to
+``gated_delta_blocked_seq`` (the same recurrence with threadgroup-staged
+q/k/v blocks and register-resident state).
 
 The module also keeps the FLA (flash-linear-attention) chunked
 WY-representation experiment as two Metal kernels (mx.fast.metal_kernel JIT;
@@ -32,6 +33,8 @@ Numerics: all accumulation in fp32; state kept fp32 (production accuracy).
 from typing import Optional, Tuple
 
 import mlx.core as mx
+
+from omlx.custom_kernels.gpu_class import is_m3_ultra
 
 CHUNK = 64
 DV_BLK = 32
@@ -624,7 +627,7 @@ def gated_delta_blocked_seq(
 
 _PIPE_TB = 12  # tokens staged per block
 _PIPE_DB = 16  # value rows per threadgroup
-_PIPE_THREADS = _PIPE_DB * 8  # 8 lanes per row
+_PIPE_DB_M3_ULTRA = 32
 
 
 def _pipe_load_vec(arr: str, dst: str, t: str) -> str:
@@ -742,8 +745,7 @@ def _pipelined_source(tb: int = _PIPE_TB) -> str:
     )
     return f"""
     constexpr int TB = {tb};
-    constexpr int DB = {_PIPE_DB};
-    constexpr int NT = {_PIPE_THREADS};
+    constexpr int NT = DB * 8;  // 8 lanes per row
     const int tid = thread_position_in_threadgroup.x;
     const int hv = threadgroup_position_in_grid.y;
     const int b = threadgroup_position_in_grid.z;
@@ -915,6 +917,8 @@ def gated_delta_pipelined(
     in_dtype = q.dtype
     if state is None:
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
+    wide = is_m3_ultra() and Dv % _PIPE_DB_M3_ULTRA == 0
+    db = _PIPE_DB_M3_ULTRA if wide else _PIPE_DB
     y, state_out = _get_kernel_p()(
         inputs=[
             q,
@@ -925,9 +929,16 @@ def gated_delta_pipelined(
             state.astype(mx.float32),
             T,
         ],
-        template=[("InT", in_dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)],
-        grid=(_PIPE_THREADS * (Dv // _PIPE_DB), Hv, B),
-        threadgroup=(_PIPE_THREADS, 1, 1),
+        template=[
+            ("InT", in_dtype),
+            ("Dk", Dk),
+            ("Dv", Dv),
+            ("Hk", Hk),
+            ("Hv", Hv),
+            ("DB", db),
+        ],
+        grid=(Dv * 8, Hv, B),
+        threadgroup=(db * 8, 1, 1),
         output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
         output_dtypes=[in_dtype, mx.float32],
     )

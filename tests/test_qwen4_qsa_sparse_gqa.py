@@ -8,11 +8,12 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.attention import fast
+from omlx.custom_kernels.gpu_class import is_m3_ultra
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-from mlx_vlm.models.qwen4_exp import qsa_fast, qsa_nax  # noqa: E402
+from mlx_vlm.models.qwen4_exp import qsa_fast, qsa_nax, qsa_simd  # noqa: E402
 
 
 def _native_available() -> bool:
@@ -26,6 +27,7 @@ def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(
     monkeypatch, query_heads
 ):
     monkeypatch.setattr(qsa_fast, "_NATIVE_MAIN_MIN_ROWS", 0)
+    monkeypatch.setattr(qsa_fast, "is_m3_ultra", lambda: False)
     queries = mx.zeros((1, query_heads, 3, 256), dtype=mx.bfloat16)
     keys = mx.zeros((1, 2, 20, 256), dtype=mx.bfloat16)
     values = mx.zeros_like(keys)
@@ -298,6 +300,9 @@ needs_nax = pytest.mark.skipif(
 needs_native = pytest.mark.skipif(
     not _native_available(), reason="native Qwen4 QSA kernel not built"
 )
+needs_simd = pytest.mark.skipif(
+    not is_m3_ultra(), reason="M3 Ultra GPU required"
+)
 
 
 # Tensor-unit QSA main attention (one query per threadgroup).
@@ -476,3 +481,77 @@ def test_nax_route_fails_closed(monkeypatch):
     monkeypatch.setattr(qsa_nax, "sparse_gqa_attention", boom)
     assert qsa_fast._nax_sparse_gqa_attention(q, k, k, sel, q_offset=4000) is None
     assert qsa_fast._NAX_QSA_MAIN_DISABLED is True
+
+
+@needs_simd
+@needs_native
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize(
+    ("lq", "q_offset", "prefix"),
+    [(37, 2100, 5), (33, 0, 0), (2100, 0, 0), (27, 8171, 3), (24, 70000, 1)],
+)
+def test_simd_attention_is_bit_identical_to_native(
+    monkeypatch, dtype, lq, q_offset, prefix
+):
+    rng = np.random.default_rng(11 + lq)
+    mx.random.seed(lq)
+    kl = q_offset + lq
+    spare = mx.full((1, 2, 29, 256), float("nan"), dtype=dtype)
+
+    def cache_view():
+        rows = mx.random.normal((1, 2, kl, 256)).astype(dtype)
+        return mx.concatenate([rows, spare], axis=2)[:, :, :kl]
+
+    q = (3 * mx.random.normal((1, 16, prefix + lq, 256))).astype(dtype)[:, :, prefix:]
+    k, v = cache_view(), cache_view()
+    sel = mx.array(_selections(rng, lq, q_offset))[None]
+
+    got = qsa_simd.sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
+    monkeypatch.setattr(qsa_fast, "is_m3_ultra", lambda: False)
+    native = qsa_fast._native_sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
+    assert got.shape == (1, lq, 16, 256)
+    assert mx.array_equal(got.view(mx.uint16), native.view(mx.uint16)).item()
+
+
+@needs_simd
+@needs_native
+def test_gathered_qsa_prefill_matches_native_attention(monkeypatch):
+    mx.random.seed(5)
+    lq, kl = 40, 2300
+    q = mx.random.normal((1, 16, lq, 256)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, kl, 256)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, kl, 256)).astype(mx.bfloat16)
+    index_queries = mx.random.normal((1, lq, 4, 128)).astype(mx.bfloat16)
+    index_keys = mx.random.normal((1, kl, 128)).astype(mx.bfloat16)
+
+    def run():
+        return qsa_fast.contiguous_causal_gathered_qsa(
+            q,
+            k,
+            v,
+            index_queries,
+            index_keys,
+            mx.arange(kl, dtype=mx.int32)[None],
+            num_query_heads=16,
+            num_key_value_heads=2,
+            head_dim=256,
+            indexer_head_dim=128,
+            compress_ratio=4,
+            token_budget=2048,
+            index_key_norm=lambda x: x,
+            apply_index_rope=lambda x, p: x,
+        )
+
+    rows = []
+    attend = qsa_simd.sparse_gqa_attention
+
+    def spy(queries, *args, **kwargs):
+        rows.append(queries.shape[2])
+        return attend(queries, *args, **kwargs)
+
+    monkeypatch.setattr(qsa_simd, "sparse_gqa_attention", spy)
+    got = run()
+    monkeypatch.setattr(qsa_fast, "is_m3_ultra", lambda: False)
+    native = run()
+    assert rows == [lq]
+    assert mx.array_equal(got.view(mx.uint16), native.view(mx.uint16)).item()
