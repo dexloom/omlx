@@ -41,6 +41,7 @@ def _module(
     hidden: int = HIDDEN,
     group_size: int = 64,
     dtype=mx.bfloat16,
+    lowrank: int = LOWRANK,
 ):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual, Qwen4ExpRMSNorm
@@ -48,14 +49,14 @@ def _module(
     width = HC * hidden
     module = Qwen4ExpGatedResidual.__new__(Qwen4ExpGatedResidual)
     nn.Module.__init__(module)
-    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, LOWRANK
+    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, lowrank
     module.hc_norm = Qwen4ExpRMSNorm(width, group_size=hidden, eps=1e-6)
     module.hc_norm.weight = (mx.random.normal((width,)) * 0.05).astype(dtype)
     module.input_mix_weight_down = nn.QuantizedLinear(
-        width, LOWRANK, bias=False, group_size=group_size, bits=bits
+        width, lowrank, bias=False, group_size=group_size, bits=bits
     )
     module.input_mix_weight_up = nn.QuantizedLinear(
-        LOWRANK, width, bias=False, group_size=group_size, bits=bits
+        lowrank, width, bias=False, group_size=group_size, bits=bits
     )
     if use_combine:
         module.block_inject_weight = nn.QuantizedLinear(
@@ -1651,6 +1652,139 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
         (new_accs, old_accs),
     ):
         assert mx.array_equal(new.view(mx.uint32), old.view(mx.uint32)).item()
+
+
+def _row_pairs_fit(hc_fused, monkeypatch, module, rows):
+    monkeypatch.setattr(hc_fused, "_pairs_preferred", lambda: True)
+    monkeypatch.setattr(hc_fused, "_DECODE_V2", True)
+    names = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight")
+    projections = [module.get(name) for name in names]
+    return hc_fused._row_pairs(rows, module.hidden_size, LOWRANK, *projections)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize(
+    "use_combine,hidden,group_size,dtype",
+    [
+        (True, HIDDEN, 64, mx.bfloat16),
+        (False, HIDDEN, 32, mx.bfloat16),
+        (True, 2048, 32, mx.float16),
+    ],
+)
+def test_row_pair_decode_keeps_three_launch_bits(
+    use_combine, hidden, group_size, dtype, monkeypatch
+):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    mx.random.seed(4021 + hidden + group_size)
+    module = _module(8, use_combine, hidden=hidden, group_size=group_size, dtype=dtype)
+    for rows in (5, 6, 7, 16):
+        assert _row_pairs_fit(hc_fused, monkeypatch, module, rows)
+        hyper = (mx.random.normal((1, rows, HC * hidden)) * 2).astype(dtype)
+        branch = mx.random.normal((1, rows, hidden)).astype(dtype)
+        gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(dtype)
+        for write in (None, (branch, gate)):
+            _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, module, hyper, write))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("use_combine", [True, False])
+def test_staged_pair_up_keeps_one_row_bits(use_combine, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    monkeypatch.setattr(hc_fused, "_pairs_preferred", lambda: True)
+    mx.random.seed(4024)
+    module = _module(8, use_combine, hidden=2048, lowrank=256)
+    assert hc_fused._staged_pair_up(4, 256, module.input_mix_weight_up)
+    hyper = (mx.random.normal((1, 4, HC * 2048)) * 2).astype(mx.bfloat16)
+    _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, module, hyper, None))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [5, 6, 16])
+def test_row_pair_decode_keeps_two_launch_fp32_sums(rows, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    mx.random.seed(4022 + rows)
+    module = _module(8)
+    assert _row_pairs_fit(hc_fused, monkeypatch, module, rows)
+    up = module.input_mix_weight_up
+    flat = (mx.random.normal((rows, WIDTH)) * 2).astype(mx.bfloat16)
+    args = (
+        module, flat, None, rows, HC, HIDDEN, LOWRANK, mx.bfloat16,
+        module.input_mix_weight_down, module.block_inject_weight,
+    )
+    _, normed, parts = hc_fused._kernel_norm_down(*args)
+    _, pair_normed, pair_parts = hc_fused._kernel_pair_norm_down(*args)
+    assert mx.array_equal(normed.view(mx.uint16), pair_normed.view(mx.uint16)).item()
+    assert mx.array_equal(parts.view(mx.uint32), pair_parts.view(mx.uint32)).item()
+
+    chunks = hc_fused._up_chunks(8, LOWRANK)
+    threads = chunks * (hc_fused._V2_UP_THREADS // chunks)
+    outputs = hc_fused._up_outputs(rows)
+    template = [
+        ("T", mx.bfloat16), ("GS_U", 64), ("K", WIDTH), ("R", LOWRANK),
+        ("HC", HC), ("H", HIDDEN), ("INJ", 1),
+    ]
+    accs = []
+    for name, source, extra, grid in (
+        (
+            "test_hc_up_accs",
+            _probe(hc_fused._U2_SOURCE, _U2_EPILOGUE, "    accs[(size_t)r * K + n] = acc;\n"),
+            [("BITS_U", 8), ("NO", outputs), ("TGS", threads)],
+            (threads, WIDTH // outputs, rows),
+        ),
+        (
+            "test_hc_pair_up_accs",
+            _probe(
+                hc_fused._PAIR_UP_SOURCE.replace("LIVE_ROWS", "xn_shape[0]"),
+                "    const float2 gate = 1.0f / (1.0f + metal::exp(-acc));\n",
+                "    for (int b = 0; b < nb; ++b) accs[rows[b] * K + n] = acc[b];\n"
+                "    const float2 gate = 1.0f / (1.0f + metal::exp(-acc));\n",
+            ),
+            [("NO", 256)],
+            (256, HIDDEN // 64, (rows + 1) // 2),
+        ),
+    ):
+        accs.append(
+            mx.fast.metal_kernel(
+                name=name,
+                input_names=["xn", "parts", "up_w", "up_s", "up_b"],
+                output_names=["mixed", "inj", "accs"],
+                header=hc_fused._V2_HEADER,
+                source=source,
+            )(
+                inputs=[normed, parts, up.weight, up.scales, up.biases],
+                template=[*template, *extra],
+                grid=grid,
+                threadgroup=(grid[0], 1, 1),
+                output_shapes=[(rows, HIDDEN), (rows, HC), (rows, WIDTH)],
+                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32],
+            )[2]
+        )
+    assert mx.array_equal(accs[0].view(mx.uint32), accs[1].view(mx.uint32)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live", [1, 4, 5, 8])
+def test_row_pair_live_window_keeps_row_bits(live, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    mx.random.seed(4023)
+    module = _module(8)
+    assert _row_pairs_fit(hc_fused, monkeypatch, module, 8)
+    hyper = (mx.random.normal((1, 8, WIDTH)) * 2).astype(mx.bfloat16)
+    branch = mx.random.normal((1, 8, HIDDEN)).astype(mx.bfloat16)
+    gate = (2 * mx.sigmoid(mx.random.normal((1, 8, HC)))).astype(mx.bfloat16)
+    want = [
+        hc_fused.fused_forward(module, hyper[:, r : r + 1], (branch[:, r : r + 1], gate[:, r : r + 1]))
+        for r in range(live)
+    ]
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        got = hc_fused.fused_forward(module, hyper, (branch, gate))
+        mx.eval(got)
+    for new, rows in zip(got, zip(*want, strict=True), strict=True):
+        assert mx.array_equal(new[:, :live], mx.concatenate(rows, axis=1)).item()
 
 
 # Deferred residual writes: a real-shape stack must match eager writes bit for bit.
