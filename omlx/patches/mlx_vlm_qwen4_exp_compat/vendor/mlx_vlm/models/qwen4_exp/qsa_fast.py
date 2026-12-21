@@ -48,6 +48,8 @@ _NATIVE_TOPK_MIN_ROWS = 8
 # Sparse GQA: gathered SDPA is faster below (NAX: 0.7 vs 1.6 ms, verify width).
 _NATIVE_MAIN_MIN_ROWS = 24
 _SPARSE_GQA_QUERY_HEADS = frozenset({16, 24})
+# Verify rows per score GEMM whose FP32 sums equal the one-row product's.
+_VERIFY_SCORE_ROWS = 4
 
 
 def contiguous_causal_query_chunk(key_tokens: int) -> int:
@@ -148,7 +150,8 @@ _DECODE_SELECT_ROWS_PROLOGUE = r"""
     const uint n = key_tokens / uint(R);
     const uint tail = key_tokens - n * uint(R);
     const uint n_last = past + rows;
-    const uint max_blocks = uint(head_scores_shape[3]);
+    const size_t head_stride = head_scores_strides[1];
+    const size_t row_stride = head_scores_strides[2];
     const float div = divisor[0];
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
@@ -163,7 +166,7 @@ _DECODE_SELECT_ROWS_PROLOGUE = r"""
         if (e < n) {
             float total = 0.0f;
             for (uint h = 0; h < H; ++h) {
-                const float v = head_scores[(h * rows + row) * max_blocks + e];
+                const float v = head_scores[h * head_stride + row * row_stride + e];
                 total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
             }
             keys[j] = qsa_order_key(metal::precise::divide(total, div));
@@ -360,6 +363,15 @@ _DECODE_SELECT_MASK_EPILOGUE = r"""
     }
 """
 
+_DECODE_SELECT_ONE_ROW_TOKENS = r"""
+    device int* toks = tokens;
+    const uint tail = uint(tail_in[0]);
+"""
+
+_DECODE_SELECT_ROWS_TOKENS = r"""
+    device int* toks = tokens + size_t(row) * (K * R + R - 1);
+"""
+
 _DECODE_SELECT_TOKENS_EPILOGUE = r"""
     // Winning blocks in increasing index order, each widened to its R tokens,
     // then the tail tokens: the simdgroups' hit counts of every chunk place
@@ -383,13 +395,13 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
         if (hit) {
             const uint e = j * TG + tid;
             for (uint r = 0; r < R; ++r) {
-                tokens[rank * R + r] = int(e * R + r);
+                toks[rank * R + r] = int(e * R + r);
             }
         }
         carry += simd_sum(v);
     }
-    if (tid < uint(tail_in[0])) {
-        tokens[K * R + tid] = int(n * R + tid);
+    if (tid < tail) {
+        toks[K * R + tid] = int(n * R + tid);
     }
 """
 
@@ -449,7 +461,11 @@ def _decode_block_selection(
                 output_names=[output],
                 header=_DECODE_SELECT_HEADER,
                 source=_DECODE_SELECT_SOURCE
-                + (_DECODE_SELECT_TOKENS_EPILOGUE if tokens else _DECODE_SELECT_MASK_EPILOGUE),
+                + (
+                    _DECODE_SELECT_ONE_ROW_TOKENS + _DECODE_SELECT_TOKENS_EPILOGUE
+                    if tokens
+                    else _DECODE_SELECT_MASK_EPILOGUE
+                ),
                 ensure_row_contiguous=True,
             )
             _DECODE_SELECT_KERNELS[output] = kernel
@@ -622,16 +638,14 @@ def batched_indexer_scores_exact(
     return exact
 
 
-def decode_block_selection_masks_rows(
+def _decode_block_selection_rows(
     head_scores: mx.array,
-    *,
     head_dim: int,
     past_len: int,
     compress_ratio: int,
     block_topk: int,
+    tokens: bool,
 ) -> mx.array | None:
-    """Token masks ``[rows, past_len + rows]`` for ``rows`` causal verify steps,
-    from FP32 head scores ``[1, heads, rows, max_blocks]``, or None."""
     if _DECODE_SELECT_DISABLED:
         return None
     if (
@@ -653,26 +667,42 @@ def decode_block_selection_masks_rows(
     per_thread = _select_per_thread(need_blocks)
     if per_thread is None:
         return None
-    signature = ("mask_rows", heads, block_topk, compress_ratio, per_thread)
+    output = "token_rows" if tokens else "mask_rows"
+    signature = (output, heads, block_topk, compress_ratio, per_thread)
     if signature in _DECODE_SELECT_FAILED:
         return None
     try:
-        kernel = _DECODE_SELECT_KERNELS.get("mask_rows")
+        kernel = _DECODE_SELECT_KERNELS.get(output)
         if kernel is None:
-            kernel = live_rows.kernel(
-                row="int(threadgroup_position_in_grid.y)",
-                rows=live_rows.grid_rows(1),
-                name="omlx_qwen4_qsa_decode_select_mask_rows",
-                input_names=["head_scores", "divisor", "past_len"],
-                output_names=["masks"],
-                header=_DECODE_SELECT_HEADER,
-                source=_DECODE_SELECT_ROWS_PROLOGUE
+            options = {
+                "name": f"omlx_qwen4_qsa_decode_select_{output}",
+                "input_names": ["head_scores", "divisor", "past_len"],
+                "output_names": ["tokens" if tokens else "masks"],
+                "header": _DECODE_SELECT_HEADER,
+                "source": _DECODE_SELECT_ROWS_PROLOGUE
                 + _DECODE_SELECT_RADIX_CORE
-                + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
-                ensure_row_contiguous=True,
+                + (
+                    _DECODE_SELECT_ROWS_TOKENS + _DECODE_SELECT_TOKENS_EPILOGUE
+                    if tokens
+                    else _DECODE_SELECT_ROWS_MASK_EPILOGUE
+                ),
+                "ensure_row_contiguous": False,
+            }
+            # Token rows index a gather, so a live window must not skip any.
+            kernel = (
+                mx.fast.metal_kernel(**options)
+                if tokens
+                else live_rows.kernel(
+                    row="int(threadgroup_position_in_grid.y)",
+                    rows=live_rows.grid_rows(1),
+                    **options,
+                )
             )
-            _DECODE_SELECT_KERNELS["mask_rows"] = kernel
+            _DECODE_SELECT_KERNELS[output] = kernel
         past_array = mx.array([past_len], dtype=mx.int32)
+        width = (
+            (block_topk + 1) * compress_ratio - 1 if tokens else past_len + rows
+        )
         result = kernel(
             inputs=[head_scores, _select_divisor(head_dim), past_array],
             template=[
@@ -683,8 +713,8 @@ def decode_block_selection_masks_rows(
             ],
             grid=(_DECODE_SELECT_THREADS, rows, 1),
             threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
-            output_shapes=[(rows, past_len + rows)],
-            output_dtypes=[mx.bool_],
+            output_shapes=[(rows, width)],
+            output_dtypes=[mx.int32 if tokens else mx.bool_],
         )[0]
         if signature not in _DECODE_SELECT_VALIDATED:
             mx.eval(result)
@@ -693,6 +723,37 @@ def decode_block_selection_masks_rows(
     except Exception as error:
         _DECODE_SELECT_FAILED[signature] = str(error)
         return None
+
+
+def decode_block_selection_masks_rows(
+    head_scores: mx.array,
+    *,
+    head_dim: int,
+    past_len: int,
+    compress_ratio: int,
+    block_topk: int,
+) -> mx.array | None:
+    """Token masks ``[rows, past_len + rows]`` for ``rows`` causal verify steps,
+    from FP32 head scores ``[1, heads, rows, max_blocks]``, or None."""
+    return _decode_block_selection_rows(
+        head_scores, head_dim, past_len, compress_ratio, block_topk, tokens=False
+    )
+
+
+def decode_block_selection_tokens_rows(
+    head_scores: mx.array,
+    *,
+    head_dim: int,
+    past_len: int,
+    compress_ratio: int,
+    block_topk: int,
+) -> mx.array | None:
+    """:func:`decode_block_selection_tokens` of ``rows`` causal verify steps, as
+    ``[rows, (block_topk + 1) * ratio - 1]``, or None. Entries past a row's own
+    tail are undefined."""
+    return _decode_block_selection_rows(
+        head_scores, head_dim, past_len, compress_ratio, block_topk, tokens=True
+    )
 
 
 def decode_block_selection_scores_masks(
@@ -1964,6 +2025,45 @@ def _decode_qsa_sdpa(
     )
 
 
+def _decode_selected_tokens(
+    head_scores: mx.array,
+    *,
+    head_dim: int,
+    key_tokens: int,
+    compress_ratio: int,
+    block_budget: int,
+) -> mx.array:
+    """Sorted key tokens ``[1, S]`` one decode row attends: its top blocks by
+    ``head_scores`` ``[1, 1, heads, blocks]``, then the incomplete tail."""
+
+    # The argpartition path below, in one launch (same sorted tokens).
+    selected_tokens = decode_block_selection_tokens(
+        head_scores,
+        head_dim=head_dim,
+        key_tokens=key_tokens,
+        compress_ratio=compress_ratio,
+        block_topk=block_budget,
+    )
+    if selected_tokens is not None:
+        return selected_tokens
+    block_scores = mx.sum(mx.maximum(head_scores, 0), axis=-2) / math.sqrt(head_dim)
+    selected_blocks = mx.argpartition(block_scores, kth=-block_budget, axis=-1)[
+        ..., -block_budget:
+    ].astype(mx.int32)
+    # Argpartition order is not chronological.  Sorting the selected set
+    # preserves the official key order for deterministic SDPA.
+    selected_blocks = mx.sort(selected_blocks, axis=-1)
+    selected_tokens = (
+        selected_blocks[..., None] * compress_ratio
+        + mx.arange(compress_ratio, dtype=mx.int32)
+    ).reshape(1, block_budget * compress_ratio)
+    complete_key_len = head_scores.shape[-1] * compress_ratio
+    if complete_key_len < key_tokens:
+        tail = mx.arange(complete_key_len, key_tokens, dtype=mx.int32)[None]
+        selected_tokens = mx.concatenate((selected_tokens, tail), axis=-1)
+    return selected_tokens
+
+
 def contiguous_causal_gathered_qsa_decode(
     queries: mx.array,
     keys: mx.array | tuple[mx.array, mx.array, mx.array],
@@ -1977,7 +2077,6 @@ def contiguous_causal_gathered_qsa_decode(
     indexer_head_dim: int,
     compress_ratio: int,
     token_budget: int,
-    head_scores: mx.array | None = None,
     kv_group_size: int | None = None,
     kv_bits: int | None = None,
 ) -> mx.array:
@@ -2025,55 +2124,15 @@ def contiguous_causal_gathered_qsa_decode(
     if pooled_index_keys.shape != (1, max_blocks, indexer_head_dim):
         raise ValueError("QSA decode pooled index-key cache has the wrong shape")
 
-    block_scores = None
-    if head_scores is None:
-        block_scores = _native_indexer_scores(
-            index_queries,
-            pooled_index_keys,
-            head_dim=indexer_head_dim,
-            compress_ratio=compress_ratio,
-            mask_q_offset=key_tokens - 1,
-        )
-    selected_tokens = None
-    if block_scores is None:
-        if head_scores is None:
-            head_scores = _portable_indexer_head_scores(
-                index_queries, pooled_index_keys, indexer_head_dim
-            )
-        if index_queries.shape[1] < _NATIVE_TOPK_MIN_ROWS:
-            # The argpartition path below, in one launch (same sorted tokens).
-            selected_tokens = decode_block_selection_tokens(
-                head_scores,
-                head_dim=indexer_head_dim,
-                key_tokens=key_tokens,
-                compress_ratio=compress_ratio,
-                block_topk=block_budget,
-            )
-        if selected_tokens is None:
-            block_scores = mx.sum(mx.maximum(head_scores, 0), axis=-2) / math.sqrt(
-                indexer_head_dim
-            )
-
-    if selected_tokens is None:
-        selected_blocks = _native_topk_indices(block_scores, block_budget)
-        if selected_blocks is None:
-            selected_blocks = mx.argpartition(
-                block_scores,
-                kth=-block_budget,
-                axis=-1,
-            )[..., -block_budget:].astype(mx.int32)
-        # Argpartition/native radix order is not chronological.  Sorting the
-        # selected set preserves the official key order for deterministic SDPA.
-        selected_blocks = mx.sort(selected_blocks, axis=-1)
-        selected_tokens = (
-            selected_blocks[..., None] * compress_ratio
-            + mx.arange(compress_ratio, dtype=mx.int32)
-        ).reshape(1, block_budget * compress_ratio)
-
-        complete_key_len = max_blocks * compress_ratio
-        if complete_key_len < key_tokens:
-            tail = mx.arange(complete_key_len, key_tokens, dtype=mx.int32)[None]
-            selected_tokens = mx.concatenate((selected_tokens, tail), axis=-1)
+    selected_tokens = _decode_selected_tokens(
+        _portable_indexer_head_scores(
+            index_queries, pooled_index_keys, indexer_head_dim
+        ),
+        head_dim=indexer_head_dim,
+        key_tokens=key_tokens,
+        compress_ratio=compress_ratio,
+        block_budget=block_budget,
+    )
 
     selected_keys = _gather_qsa_kv(
         keys, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
@@ -2088,6 +2147,107 @@ def contiguous_causal_gathered_qsa_decode(
         head_dim**-0.5,
     )
     return output.transpose(0, 2, 1, 3)
+
+
+def contiguous_causal_gathered_qsa_decode_rows(
+    queries: mx.array,
+    keys: mx.array | tuple[mx.array, mx.array, mx.array],
+    values: mx.array | tuple[mx.array, mx.array, mx.array],
+    index_queries: mx.array,
+    pooled_index_keys: mx.array,
+    *,
+    num_key_value_heads: int,
+    head_dim: int,
+    indexer_head_dim: int,
+    compress_ratio: int,
+    token_budget: int,
+    kv_group_size: int | None = None,
+    kv_bits: int | None = None,
+) -> mx.array:
+    """:func:`contiguous_causal_gathered_qsa_decode` of each of the last ``R``
+    cached positions, bit for bit, as ``[1, R, H, D]``.
+
+    ``queries`` is ``[1, H, R, D]`` and ``index_queries`` ``[1, R, h, d]``.
+    SDPA partitions keys by their count, so only rows with equally long causal
+    tails share a call, each row as its own group of K/V heads.
+    """
+
+    _, heads, rows, _ = queries.shape
+    quantized_kv, key_tokens = _validate_qsa_kv(
+        keys,
+        values,
+        batch=1,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=head_dim,
+        query_dtype=queries.dtype,
+        kv_group_size=kv_group_size,
+        kv_bits=kv_bits,
+    )
+    block_budget = token_budget // compress_ratio
+    past_len = key_tokens - rows
+    row_tokens = []
+    for start in range(0, rows, _VERIFY_SCORE_ROWS):
+        scores = _portable_indexer_head_scores(
+            index_queries[:, start : start + _VERIFY_SCORE_ROWS],
+            pooled_index_keys,
+            indexer_head_dim,
+        )
+        selected = decode_block_selection_tokens_rows(
+            scores.swapaxes(1, 2),
+            head_dim=indexer_head_dim,
+            past_len=past_len + start,
+            compress_ratio=compress_ratio,
+            block_topk=block_budget,
+        )
+        for row in range(scores.shape[1]):
+            visible = past_len + start + row + 1
+            if selected is None:
+                tokens = _decode_selected_tokens(
+                    scores[:, row : row + 1, :, : visible // compress_ratio],
+                    head_dim=indexer_head_dim,
+                    key_tokens=visible,
+                    compress_ratio=compress_ratio,
+                    block_budget=block_budget,
+                )
+            else:
+                width = token_budget + visible % compress_ratio
+                tokens = selected[row : row + 1, :width]
+            row_tokens.append(tokens)
+
+    outputs = []
+    order = []
+    for first in range(min(rows, compress_ratio)):
+        group = range(first, rows, compress_ratio)
+        order.extend(group)
+        tokens = mx.concatenate([row_tokens[row] for row in group], axis=1)
+        kv_shape = (1, num_key_value_heads * len(group), -1, head_dim)
+        selected_keys, selected_values = (
+            _gather_qsa_kv(
+                kv, tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
+            ).reshape(kv_shape)
+            for kv in (keys, values)
+        )
+        group_queries = (
+            queries[:, :, first::compress_ratio]
+            .reshape(num_key_value_heads, -1, len(group), head_dim)
+            .transpose(0, 2, 1, 3)
+            .reshape(1, heads * len(group), 1, head_dim)
+        )
+        outputs.append(
+            _decode_qsa_sdpa(
+                mx.contiguous(group_queries),
+                selected_keys,
+                selected_values,
+                head_dim**-0.5,
+            )
+            .reshape(num_key_value_heads, len(group), -1, head_dim)
+            .transpose(1, 0, 2, 3)
+            .reshape(1, len(group), heads, head_dim)
+        )
+    if len(outputs) == 1:
+        return outputs[0]
+    inverse = sorted(range(rows), key=order.__getitem__)
+    return mx.concatenate(outputs, axis=1)[:, mx.array(inverse)]
 
 
 def contiguous_causal_gathered_qsa(

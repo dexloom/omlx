@@ -442,3 +442,28 @@ def test_quantized_verify_rows_equal_serial_decode_steps(shared_prefill, bits, c
             assert _bit_equal(got, want)
         cache.trim(2)
         reference.trim(2)
+
+
+@pytest.mark.parametrize("bits", [None, 4, 8])
+@pytest.mark.parametrize("context,rows", [(2045, 16), (2062, 8), (2062, 16)])
+def test_gathered_verify_rows_equal_serial_across_tail_lengths(
+    shared_prefill, bits, context, rows
+):
+    attn, cache = shared_prefill(context)
+    if bits is None:
+        reference = _copy_cache(cache)
+        state = _state
+    else:
+        cache = cache.to_quantized(group_size=64, bits=bits)
+        reference = _copy_quant_cache(cache)
+        state = _quant_state
+    mx.random.seed(307 + rows)
+    for _ in range(2):
+        x = mx.random.normal((1, rows, _CONFIG.hidden_size)).astype(mx.bfloat16)
+        verified = _verify(attn, cache, x, text_positions=True)
+        expected = _serial(attn, reference, x, text_positions=True)
+        assert _bit_equal(verified, expected)
+        for got, want in zip(state(cache), state(reference)):
+            assert _bit_equal(got, want)
+        cache.trim(rows - 3)
+        reference.trim(rows - 3)
