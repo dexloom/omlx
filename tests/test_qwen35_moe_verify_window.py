@@ -300,13 +300,18 @@ def test_kernel_failure_falls_back_to_the_composed_verifier(monkeypatch, engaged
     assert _same_bits(out, old)
 
 
-def test_top8_window_and_batched_rows_equal_one_token_decode(engaged):
+@pytest.mark.parametrize("g15d", [False, True])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_top8_window_and_batched_rows_equal_one_token_decode(
+    dtype, g15d, engaged, monkeypatch
+):
     """Qwen3.5/3.6-35B-A3B oQ layout (hidden 2048, intermediate 512, top-8):
     verify windows and batched decode rows equal the fused one-token decode
-    of each row."""
-    hidden, dtype = 2048, mx.float16
+    of each row, on the M3 Ultra launches and the others."""
+    monkeypatch.setattr(routed, "is_m3_ultra", lambda: g15d)
+    hidden = 2048
     block = _block(4, bits=4, hidden=hidden, inter=512, top_k=8, dtype=dtype)
-    for rows in (1, 3, 8):
+    for rows in (1, 3, 4, 8, 9, 16):
         for step in range(3):
             _check(block, _inputs(rows, step, hidden=hidden, dtype=dtype), engaged)
     x = _inputs(3, 0, hidden=hidden, dtype=dtype).reshape(3, 1, hidden)
@@ -423,6 +428,53 @@ def test_fp32_window_kernels_equal_one_token_kernels(bits):
         )[0]
         assert mx.array_equal(h[r].view(mx.uint32), h_r.view(mx.uint32)).item()
         assert mx.array_equal(y[r].view(mx.uint32), y_r.view(mx.uint32)).item()
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_fp32_paired_kernel_equals_window_kernel(bits):
+    """The paired gate+up launch in FP32 against the window launch, for experts
+    selected by one row, an even and an odd number of rows, at other slots;
+    inside a live window the rows past the count neither pair nor run."""
+    f32, hidden, inter, experts, top_k, rows = mx.float32, 2048, 512, 24, 8, 13
+    mx.random.seed(80 + bits)
+    fmt = routed._Format
+    routed_fmt, shared_fmt, gate_fmt = fmt(bits, 64, True), fmt(8, 128, True), fmt(8, 64, True)
+    gate_up = _quantized((experts, 2 * inter, hidden), 64, bits)
+    shared = _quantized((inter, hidden), 128, 8) + _quantized((inter, hidden), 128, 8)
+    gate_row = _quantized((1, hidden), 64, 8)
+    # Expert 23 serves one row, the others follow a skewed distribution.
+    order = [mx.random.permutation(12 if r % 3 else 23)[:top_k] for r in range(rows)]
+    order[4] = mx.concatenate([order[4][:3], mx.array([23]), order[4][4:]])
+    ids = mx.stack(order).astype(mx.uint32)
+    counts = {ids.reshape(-1).tolist().count(e) for e in range(experts)}
+    assert 1 in counts and any(c > 1 and c % 2 for c in counts)
+    assert any(c and c % 2 == 0 for c in counts)
+    x = mx.random.normal((rows, hidden))
+    width = (top_k + 1) * inter + 1
+
+    def gate_up_launch(kernel):
+        return kernel(
+            inputs=[x, *gate_up, ids, *shared, *gate_row],
+            template=[
+                ("T", f32), ("K", hidden), ("NI", inter), ("RPS", 2), ("NSG", 2),
+                ("NS", inter), ("TOPK", top_k), ("M", rows),
+            ],
+            grid=(32, 2 * (1 + (top_k + 1) * inter // 4) * rows, 1),
+            threadgroup=(32, 2, 1),
+            output_shapes=[(rows, width)],
+            output_dtypes=[f32],
+            init_value=0,
+        )[0]
+
+    formats = (routed_fmt, shared_fmt, gate_fmt)
+    h = gate_up_launch(routed._gate_up_window_kernel(*formats))
+    paired = routed._gate_up_paired_kernel(*formats)
+    assert mx.array_equal(gate_up_launch(paired).view(mx.uint32), h.view(mx.uint32)).item()
+    for live in (1, 6, 13):
+        with live_rows.window(mx.array([live], dtype=mx.uint32), rows):
+            part = gate_up_launch(paired)
+        assert mx.array_equal(part[:live].view(mx.uint32), h[:live].view(mx.uint32)).item()
+        assert not mx.any(part[live:]).item()
 
 
 def test_fp32_window_router_equals_one_row_router():

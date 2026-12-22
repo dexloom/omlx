@@ -43,6 +43,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..custom_kernels.gpu_class import is_m3_ultra
 from ..lora_adapters import LoRALinear, lora_base
 from ..oqh.trellis import TrellisLinear
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
@@ -1856,6 +1857,7 @@ _QWEN4_VERIFY_OUT_TILES_8BIT = {
     12: (4, 4),
     16: (4, 4),
 }
+_QWEN4_VERIFY_OUT_TILES_8BIT_G15D = {**_QWEN4_VERIFY_OUT_TILES_8BIT, 3: (1, 3)}
 
 
 def _qwen4_verify_in_tile(rows):
@@ -1871,7 +1873,10 @@ def _qwen4_verify_out_tile(rows):
 
 
 def _qwen4_verify_out_tile_8bit(rows):
-    return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
+    tiles = (
+        _QWEN4_VERIFY_OUT_TILES_8BIT_G15D if is_m3_ultra() else _QWEN4_VERIFY_OUT_TILES_8BIT
+    )
+    return tiles.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
 @functools.cache

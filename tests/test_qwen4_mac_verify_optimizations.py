@@ -188,3 +188,15 @@ def test_qwen4_fused_tile_and_gdn_8bit_tiles_bit_equal(rows):
         mx.eval(got_out, want_out)
         assert _bit_equal(got_out, want_out)
 
+
+@pytest.mark.parametrize("g15d, tile", [(False, (4, 3)), (True, (1, 3))])
+def test_gdn_three_row_out_projection_tile_bit_equal(g15d, tile, monkeypatch):
+    monkeypatch.setattr(gdn_prework, "is_m3_ultra", lambda: g15d)
+    assert gdn_prework._qwen4_verify_out_tile_8bit(3) == tile
+    lin = _qlinear(4096, 2048, 8, 64, mx.bfloat16, seed=53)
+    x = (mx.random.normal((1, 3, 4096)) * 0.5).astype(mx.bfloat16)
+    qmv = rq.rows_qmv(
+        lin.weight, lin.scales, lin.biases, 8, 64, "affine",
+        mx.bfloat16, gdn_prework._qwen4_verify_out_tile_8bit, unrolled=True,
+    )
+    assert _bit_equal(qmv(x), _serial(lin, x))

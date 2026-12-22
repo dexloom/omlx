@@ -421,6 +421,20 @@ def test_pipelined_float32_matches_fp64_reference(Hk, Hv):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+def test_pipelined_32_row_threadgroups_are_bit_identical(monkeypatch, dtype):
+    import omlx.custom_kernels.attention.gated_delta as gdn
+
+    q, k, v, g, beta, state = _gdn_inputs(1, 101, 16, 32, dtype)
+    monkeypatch.setattr(gdn, "is_m3_ultra", lambda: False)
+    y_16, s_16 = gdn.gated_delta_pipelined(q, k, v, g, beta, state)
+    monkeypatch.setattr(gdn, "is_m3_ultra", lambda: True)
+    y_32, s_32 = gdn.gated_delta_pipelined(q, k, v, g, beta, state)
+    assert mx.array_equal(y_32.view(mx.uint8), y_16.view(mx.uint8)).item()
+    assert mx.array_equal(s_32.view(mx.uint8), s_16.view(mx.uint8)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
 def test_pipelined_split_prefill_equals_one_shot():
     from omlx.custom_kernels.attention.gated_delta import gated_delta_pipelined
 

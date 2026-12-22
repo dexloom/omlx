@@ -21,6 +21,8 @@ instead fall back to MLX for the process after a failure or a bitwise
 mismatch on first use. Later evaluation errors propagate.
 Where the geometry allows, small decode batches take two launches in place of
 the three-launch kernels (norm, down/inject, up/mix); both produce the same bits.
+On the M3 Ultra, five or more rows with 8-bit projections (four in the up
+projection) are computed two per threadgroup, also with the same bits.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.custom_kernels.gpu_class import is_m3_ultra
 from omlx.patches import live_rows
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 
@@ -508,6 +511,266 @@ _U2_SOURCE = r"""
 """
 
 
+# Two rows per threadgroup, for 8-bit projections: one weight load and one
+# byte-to-float conversion serve both rows, whose sums are the two lanes of a
+# float2. Each lane runs the _NDN_SOURCE / _U_SOURCE operations in their order.
+# An odd last row fills both lanes and is stored once.
+_PAIR_ROWS = r"""
+    const int live = int(LIVE_ROWS);
+    const int row0 = int(threadgroup_position_in_grid.z) * 2;
+    if (row0 >= live) return;
+    const int nb = min(2, live - row0);
+    const size_t rows[2] = {size_t(row0), size_t(row0 + nb - 1)};
+"""
+
+_PAIR_DOWN_TEMPLATE = _PAIR_ROWS + r"""
+    typedef vec<T, 2> T2;
+    const uint t = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const int ks = int(threadgroup_position_in_grid.y & 3);
+    const int g = int(threadgroup_position_in_grid.y >> 2);
+    constexpr int PER = H / 256;
+    constexpr int PR = R + HC;
+    constexpr int ROWS_TG = 8 * RPS;
+    constexpr int NDG = R / ROWS_TG;
+    static_assert(HC == 4 && K == 4 * H && H % 256 == 0 && R % ROWS_TG == 0,
+                  "down K slice ks is stream ks, in whole blocks");
+    threadgroup T2 xs[H];
+    threadgroup float2 npart[8];
+    const size_t base = (size_t)ks * H;
+    const device T* wp = w + base;
+    const float e = eps[0];
+    float wv[PER];
+    float2 v[PER];
+    float2 ss = float2(0.0f);
+    // LOAD
+    ss = simd_sum(ss);
+    if (lane == 0) npart[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 tot = float2(0.0f);
+    for (int i = 0; i < 8; ++i) tot += npart[i];
+    const float2 inv = metal::rsqrt(tot / float(H) + e);
+    T2 ns[PER];
+    for (int i = 0; i < PER; ++i) {
+        ns[i] = T2(v[i] * inv * (1.0f + wv[i]));
+        xs[int(t) + i * 256] = ns[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (g < NDG) {
+        constexpr int G = K / GS_D;
+        const int out_row = g * ROWS_TG + int(sg) * RPS;
+        const device uchar4* wq = (const device uchar4*)down_w
+            + (size_t)out_row * (K / 4) + ks * (H / 4) + int(lane) * 2;
+        const device T* sp = down_s + out_row * G + ks * (H / GS_D) + int(lane) * 8 / GS_D;
+        const device T* bp = down_b + out_row * G + ks * (H / GS_D) + int(lane) * 8 / GS_D;
+        const threadgroup T2* xp = xs + int(lane) * 8;
+        float2 result[RPS] = {float2(0.0f)};
+        for (int k = 0; k < H; k += 256) {
+            float2 xv[8];
+            float2 sum = float2(0.0f);
+            for (int i = 0; i < 8; ++i) {
+                xv[i] = float2(xp[i]);
+                sum += xv[i];
+            }
+            for (int r = 0; r < RPS; ++r) {
+                const float4 lo = float4(wq[r * (K / 4)]);
+                const float4 hi = float4(wq[r * (K / 4) + 1]);
+                float2 acc = float2(0.0f);
+                for (int i = 0; i < 4; ++i) acc += xv[i] * lo[i];
+                for (int i = 0; i < 4; ++i) acc += xv[4 + i] * hi[i];
+                result[r] += float(sp[r * G]) * acc + sum * float(bp[r * G]);
+            }
+            wq += 64;
+            sp += 256 / GS_D;
+            bp += 256 / GS_D;
+            xp += 256;
+        }
+        for (int r = 0; r < RPS; ++r) {
+            const float2 v = simd_sum(result[r]);
+            if (lane != 0) continue;
+            for (int b = 0; b < nb; ++b) parts[(rows[b] * 4 + ks) * PR + out_row + r] = v[b];
+        }
+    } else if (int(sg) < HC) {
+        constexpr int G = K / GS_I;
+        const device uchar4* wq = (const device uchar4*)inject_w
+            + (size_t)sg * (K / 4) + ks * (H / 4) + int(lane);
+        const device T* sp = inject_s + int(sg) * G + ks * (H / GS_I) + int(lane) * 4 / GS_I;
+        const device T* bp = inject_b + int(sg) * G + ks * (H / GS_I) + int(lane) * 4 / GS_I;
+        const threadgroup T2* xp = xs + int(lane) * 4;
+        float2 result = float2(0.0f);
+        for (int k = 0; k < H; k += 128) {
+            const float4 q = float4(wq[0]);
+            float2 sum = float2(0.0f);
+            float2 acc = float2(0.0f);
+            for (int i = 0; i < 4; ++i) {
+                const float2 xv = float2(xp[i]);
+                sum += xv;
+                acc += xv * q[i];
+            }
+            result += float(sp[0]) * acc + sum * float(bp[0]);
+            wq += 32;
+            sp += 128 / GS_I;
+            bp += 128 / GS_I;
+            xp += 128;
+        }
+        const float2 v = simd_sum(result);
+        if (lane == 0) {
+            for (int b = 0; b < nb; ++b) parts[(rows[b] * 4 + ks) * PR + R + int(sg)] = v[b];
+        }
+    }
+    for (int i = g; i < PER; i += NDG + INJ) {
+        for (int b = 0; b < nb; ++b) {
+            const size_t at = rows[b] * K + base + int(t) + i * 256;
+            xn[at] = ns[i][b];
+            // WRITE
+        }
+    }
+"""
+
+_PAIR_LOAD = r"""
+    for (int i = 0; i < PER; ++i) {
+        const int k = int(t) + i * 256;
+        wv[i] = float(wp[k]);
+        for (int b = 0; b < 2; ++b) v[i][b] = float(x[rows[b] * K + base + k]);
+        ss += v[i] * v[i];
+    }
+"""
+
+_PAIR_WRITE_LOAD = r"""
+    T2 ys[PER];
+    float2 g_s;
+    for (int b = 0; b < 2; ++b) g_s[b] = float(gate[rows[b] * HC + ks]);
+    for (int i = 0; i < PER; ++i) {
+        const int k = int(t) + i * 256;
+        wv[i] = float(wp[k]);
+        for (int b = 0; b < 2; ++b) {
+            const T y = T(float(x[rows[b] * K + base + k])
+                + float(T(float(branch[rows[b] * H + k]) * g_s[b])));
+            ys[i][b] = y;
+            v[i][b] = float(y);
+        }
+        ss += v[i] * v[i];
+    }
+"""
+
+_PAIR_DOWN_SOURCE = _PAIR_DOWN_TEMPLATE.replace("    // LOAD\n", _PAIR_LOAD).replace(
+    "            // WRITE\n", ""
+)
+_PAIR_WRITE_DOWN_SOURCE = _PAIR_DOWN_TEMPLATE.replace(
+    "    // LOAD\n", _PAIR_WRITE_LOAD
+).replace("// WRITE\n", "y_out[at] = ys[i][b];\n")
+
+# Threadgroup y owns the NO up rows n = s * H + y * NO / HC + h.
+_PAIR_UP_TEMPLATE = _PAIR_ROWS + r"""
+    constexpr int GROUPS_R = R / GS_U;
+    constexpr int NC = R / 8;
+    constexpr int CPG = GS_U / 8;
+    constexpr int PR = R + HC;
+    constexpr int HB = NO / HC;
+    threadgroup float2 acts[R];
+    const uint t = thread_index_in_threadgroup;
+    const int h0 = int(threadgroup_position_in_grid.y) * HB;
+    const int h = h0 + int(t >> 2);
+    const int s = int(t & 3);
+    const int n = s * H + h;
+    float2 xnv = float2(0.0f);
+    if (int(t) < NO) {
+        for (int b = 0; b < 2; ++b) xnv[b] = float(xn[rows[b] * K + n]);
+    }
+    for (int i = int(t); i < R; i += 256) {
+        float2 v;
+        for (int b = 0; b < 2; ++b) {
+            const device float* pp = parts + rows[b] * 4 * PR + i;
+            v[b] = pp[0] + pp[PR] + pp[2 * PR] + pp[3 * PR];
+        }
+        v = v / float(HC);
+        acts[i] = float2(vec<T, 2>(v / (1.0f + metal::exp(-v))));
+    }
+    T injv[2] = {T(0.0f), T(0.0f)};
+    const bool inj_thread = INJ != 0 && threadgroup_position_in_grid.y == 0 && int(t) < HC;
+    if (inj_thread) {
+        for (int b = 0; b < nb; ++b) {
+            const device float* pp = parts + rows[b] * 4 * PR + R + int(t);
+            float v = pp[0] + pp[PR] + pp[2 * PR] + pp[3 * PR];
+            v = v / float(HC);
+            injv[b] = T(2.0f / (1.0f + metal::exp(-v)));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // ACCUMULATE
+    const float2 gate = 1.0f / (1.0f + metal::exp(-acc));
+    float2 v = gate * xnv;
+    v += simd_shuffle_down(v, 1);
+    v += simd_shuffle_down(v, 2);
+    for (int b = 0; b < nb; ++b) {
+        if (s == 0) mixed[rows[b] * H + h] = T(v[b] / float(HC));
+        if (inj_thread) inj[rows[b] * HC + int(t)] = injv[b];
+    }
+"""
+
+# One thread per up row, over chunk sums staged as FP32.
+_PAIR_UP_SOURCE = _PAIR_UP_TEMPLATE.replace("    // ACCUMULATE\n", r"""
+    threadgroup float2 sums[NC];
+    if (int(t) < NC) {
+        float2 sum = float2(0.0f);
+        for (int i = 0; i < 8; ++i) sum += acts[int(t) * 8 + i];
+        sums[t] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device uchar4* wq = (const device uchar4*)up_w + (size_t)n * (R / 4);
+    const device T* sp = up_s + (size_t)n * GROUPS_R;
+    const device T* bp = up_b + (size_t)n * GROUPS_R;
+    const threadgroup float2* a = acts;
+    float2 acc = float2(0.0f);
+    for (int gq = 0; gq < GROUPS_R; ++gq) {
+        const float sc = float(sp[gq]);
+        const float bi = float(bp[gq]);
+        for (int c = 0; c < CPG; ++c) {
+            const float4 lo = float4(wq[0]);
+            const float4 hi = float4(wq[1]);
+            float2 m = float2(0.0f);
+            for (int i = 0; i < 4; ++i) m += a[i] * lo[i];
+            for (int i = 0; i < 4; ++i) m += a[4 + i] * hi[i];
+            acc += sc * m + sums[gq * CPG + c] * bi;
+            wq += 2;
+            a += 8;
+        }
+    }
+""")
+
+# Every thread stages one chunk of its up rows, as _U2_SOURCE does.
+_PAIR_STAGED_UP_SOURCE = _PAIR_UP_TEMPLATE.replace("    // ACCUMULATE\n", r"""
+    threadgroup float2 q[NO * (NC + 1)];
+    {
+        const int c = int(t) % NC;
+        const int gq = c / CPG;
+        float2 xv[8];
+        float2 sum = float2(0.0f);
+        for (int i = 0; i < 8; ++i) {
+            xv[i] = acts[c * 8 + i];
+            sum += xv[i];
+        }
+        for (int j = int(t) / NC; j < NO; j += 256 / NC) {
+            const size_t nj = (j / HB) * H + h0 + j % HB;
+            const device uchar4* wq = (const device uchar4*)up_w + nj * (R / 4) + c * 2;
+            const float4 lo = float4(wq[0]);
+            const float4 hi = float4(wq[1]);
+            float2 m = float2(0.0f);
+            for (int i = 0; i < 4; ++i) m += xv[i] * lo[i];
+            for (int i = 0; i < 4; ++i) m += xv[4 + i] * hi[i];
+            q[j * (NC + 1) + c] = float(up_s[nj * GROUPS_R + gq]) * m
+                + sum * float(up_b[nj * GROUPS_R + gq]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(t) >= NO) return;
+    const threadgroup float2* qp = q + (s * HB + int(t >> 2)) * (NC + 1);
+    float2 acc = float2(0.0f);
+    for (int c = 0; c < NC; ++c) acc += qp[c];
+""")
+
+
 # Prefill epilogue for one row per threadgroup:
 # - mixed = mean over streams of sigmoid(up) * normed, with BF16 rounding after
 #   each gate, product and partial sum.
@@ -655,6 +918,24 @@ def _kernel(
         else:
             kernel = live_rows.kernel(row=row, rows=live_rows.grid_rows(2), **options)
         _KERNELS[name] = kernel
+    return kernel
+
+
+def _pair_kernel(name: str, input_names: list[str], output_names: list[str], source: str):
+    """A kernel whose threadgroups each compute two rows of its first input."""
+    kernel = _KERNELS.get(name)
+    if kernel is None:
+        total = f"{input_names[0]}_shape[0]"
+        kernel = _KERNELS[name] = live_rows.kernel(
+            name=name,
+            input_names=input_names,
+            output_names=output_names,
+            header=_V2_HEADER,
+            source=source.replace("LIVE_ROWS", total),
+            live_source=source.replace("LIVE_ROWS", "live_row_count[0]"),
+            rows=lambda launch: launch["inputs"][0].shape[0],
+            ensure_row_contiguous=True,
+        )
     return kernel
 
 
@@ -934,6 +1215,11 @@ def _pack_factor(bits: int) -> int:
 _V2_MAX_ROWS = 6
 _V2_UP_THREADS = 320
 _TG_MEMORY_BYTES = 32768
+# Below five rows the row-pair norm/down only matches the one-row threadgroups;
+# four rows gain from the up projection alone, below that nothing does.
+_PAIR_MIN_ROWS = 5
+_PAIR_UP_ROWS = 4
+_PAIR_STAGED_OUTPUTS = 64
 
 
 @functools.lru_cache(maxsize=None)
@@ -942,6 +1228,37 @@ def _gpu_class() -> str:
         return str(mx.device_info().get("architecture", ""))[-1:]
     except Exception:
         return ""
+
+
+def _row_pairs(rows: int, hidden: int, lowrank: int, down, up, inject) -> bool:
+    """Whether the row-pair decode kernels apply: 8-bit projections, whole down
+    blocks, and one up thread per chunk sum."""
+    return (
+        rows >= _PAIR_MIN_ROWS
+        and _DECODE_V2
+        and is_m3_ultra()
+        and hidden % 256 == 0
+        and hidden * 4 + 64 <= _TG_MEMORY_BYTES
+        and lowrank // 8 <= 256
+        and lowrank % (8 * _pair_down_rps(rows)) == 0
+        and all(q is None or q.bits == 8 for q in (down, up, inject))
+    )
+
+
+def _staged_pair_up(rows: int, lowrank: int, up) -> bool:
+    """Whether the four-row up projection stages two rows per threadgroup."""
+    chunks = lowrank // 8
+    return (
+        rows == _PAIR_UP_ROWS
+        and is_m3_ultra()
+        and up.bits == 8
+        and 256 % chunks == 0
+        and (lowrank + _PAIR_STAGED_OUTPUTS * (chunks + 1)) * 8 <= _TG_MEMORY_BYTES
+    )
+
+
+def _pair_down_rps(rows: int) -> int:
+    return 2 if rows <= 6 else 4
 
 
 def _up_chunks(bits: int, lowrank: int) -> int:
@@ -1040,6 +1357,85 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
         **launch,
     )
     return written, normed, parts
+
+
+def _kernel_pair_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject):
+    """_kernel_norm_down's outputs, from two rows per threadgroup."""
+    width = hc * hidden
+    tensors = inject if inject is not None else down
+    rps = _pair_down_rps(rows)
+    names = ["w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"]
+    inputs = [
+        module["hc_norm"]["weight"],
+        _eps_array(module),
+        down["weight"],
+        down["scales"],
+        down["biases"],
+        tensors["weight"],
+        tensors["scales"],
+        tensors["biases"],
+    ]
+    launch = dict(
+        template=[
+            ("T", dtype),
+            ("GS_D", down.group_size),
+            ("GS_I", tensors.group_size),
+            ("K", width),
+            ("H", hidden),
+            ("R", lowrank),
+            ("HC", hc),
+            ("INJ", int(inject is not None)),
+            ("RPS", rps),
+        ],
+        grid=(256, hc * _down_row_groups(lowrank, inject is not None, rps), (rows + 1) // 2),
+        threadgroup=(256, 1, 1),
+    )
+    shapes = [(rows, width), (rows, hc, lowrank + hc)]
+    types = [dtype, mx.float32]
+    if operands is None:
+        normed, parts = _pair_kernel(
+            "omlx_qwen4_hc_pair_norm_down", ["x", *names], ["xn", "parts"], _PAIR_DOWN_SOURCE
+        )(inputs=[flat, *inputs], output_shapes=shapes, output_dtypes=types, **launch)
+        return None, normed, parts
+    return _pair_kernel(
+        "omlx_qwen4_hc_pair_write_norm_down",
+        ["x", "branch", "gate", *names],
+        ["y_out", "xn", "parts"],
+        _PAIR_WRITE_DOWN_SOURCE,
+    )(
+        inputs=[flat, *operands, *inputs],
+        output_shapes=[(rows, width), *shapes],
+        output_dtypes=[dtype, *types],
+        **launch,
+    )
+
+
+def _kernel_pair_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: bool):
+    """_kernel_up_mix's outputs, from two rows per threadgroup."""
+    staged = rows == _PAIR_UP_ROWS
+    outputs = _PAIR_STAGED_OUTPUTS if staged else 256
+    return _pair_kernel(
+        "omlx_qwen4_hc_pair_staged_up" if staged else "omlx_qwen4_hc_pair_up",
+        ["xn", "parts", "up_w", "up_s", "up_b"],
+        ["mixed", "inj"],
+        _PAIR_STAGED_UP_SOURCE if staged else _PAIR_UP_SOURCE,
+    )(
+        inputs=[normed, parts, up["weight"], up["scales"], up["biases"]],
+        template=[
+            ("T", dtype),
+            ("GS_U", up.group_size),
+            ("K", hc * hidden),
+            ("R", lowrank),
+            ("HC", hc),
+            ("H", hidden),
+            ("INJ", int(inject)),
+            ("NO", outputs),
+        ],
+        grid=(256, hc * hidden // outputs, (rows + 1) // 2),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, hidden), (rows, hc)],
+        output_dtypes=[dtype, dtype],
+    )
 
 
 def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: bool):
@@ -1415,12 +1811,16 @@ def fused_forward(module, hyper_input, write=None):
             operands = _write_operands(hyper_input, write, hidden, hc)
             if operands is None:
                 return None
-        v2 = _decode_v2(rows, hc, hidden, lowrank, up.bits, inject is not None)
+        pairs = _row_pairs(rows, hidden, lowrank, down, up, inject)
+        v2 = pairs or _decode_v2(rows, hc, hidden, lowrank, up.bits, inject is not None)
         if v2:
-            written, normed, parts = _kernel_norm_down(
+            pair_up = pairs or _staged_pair_up(rows, lowrank, up)
+            norm_down = _kernel_pair_norm_down if pairs else _kernel_norm_down
+            up_mix = _kernel_pair_up_mix if pair_up else _kernel_up_mix
+            written, normed, parts = norm_down(
                 module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject
             )
-            mixed, injection = _kernel_up_mix(
+            mixed, injection = up_mix(
                 normed, parts, rows, hc, hidden, lowrank, dtype, up, inject is not None
             )
         else:
@@ -1497,6 +1897,7 @@ def fused_forward(module, hyper_input, write=None):
             inject.group_size if inject is not None else None,
             write is not None,
             v2,
+            pairs,
         )
         if signature not in _VALIDATED:
             # Metal compilation is lazy. Validate once, without synchronizing

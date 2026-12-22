@@ -59,7 +59,9 @@ row with the one-token source verbatim (threadgroups of one weight block for
 consecutive rows are adjacent, so shared experts are fetched once through
 the cache). Up to three rows select inside the gate+up launch; from four
 rows on the recomputed selections cost more than the routing launch
-(``softmax_topk_rows``) they save, so it runs on its own. Every row is
+(``softmax_topk_rows``) they save, so it runs on its own. M3 Ultra folds up
+to eight rows; its wider windows decode an expert's weights once for every
+two rows that select it, from a grid of the same shape. Every row is
 bit-identical to the fused one-token call on that row. This replaces the
 verifier's composed MoE (about fifteen launches, two of them binding the
 whole stacked experts) in every armed verify, row-exact or not, when the
@@ -86,6 +88,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..custom_kernels.gpu_class import is_m3_ultra
 from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
@@ -119,6 +122,9 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
+# M3 Ultra (80 cores, oQ4e shapes): pairing the rows that share an expert beats
+# the unpaired window launch from nine rows up.
+_G15D_PAIR_MIN_ROWS = 9
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
@@ -426,6 +432,120 @@ METAL_FUNC void qmv_rows(
 }
 """
 
+# qmv_fast rows of R input vectors x, x + x_step (R <= 2) against one decode of
+# the 4- or 8-bit weights: each (row, vector) sum keeps qmv_rows' lane
+# partition and add order. result[r * (NA + NB) + row] is vector r's row. The
+# full unroll keeps the per-row arrays in registers.
+_PAIR_ROWS = r"""
+#define OMLX_UNROLL _Pragma("clang loop unroll(full)")
+template <typename T, int K, int NA, int NB, int R>
+METAL_FUNC void qmv_pair_rows(
+    const device uint8_t* wa,
+    const device T* sa,
+    const device T* ba,
+    size_t row_a,
+    const device uint8_t* wb,
+    const device T* sb,
+    const device T* bb,
+    size_t row_b,
+    const device T* x,
+    int x_step,
+    uint simd_lid,
+    thread float* result) {
+  static_assert(FAST && (BITS == 4 || BITS == 8), "unsupported pair format");
+  constexpr int in_vec_size_w = K * BYTES_PER_PACK / PACK_FACTOR;
+  constexpr int in_vec_size_g = K / GS;
+  constexpr int NW = NA + NB;
+  const int lane_w = int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;
+  const int lane_g = int(simd_lid) / SCALE_STEP_PER_THREAD;
+  wa += row_a * in_vec_size_w + lane_w;
+  sa += row_a * in_vec_size_g + lane_g;
+  ba += row_a * in_vec_size_g + lane_g;
+  wb += row_b * in_vec_size_w + lane_w;
+  sb += row_b * in_vec_size_g + lane_g;
+  bb += row_b * in_vec_size_g + lane_g;
+  x += int(simd_lid) * VALUES_PER_THREAD;
+
+  float total[NW * R];
+  OMLX_UNROLL for (int j = 0; j < NW * R; j++) {
+    total[j] = 0;
+  }
+  for (int k = 0; k < K; k += BLOCK_SIZE) {
+    float accum[NW * R];
+    float sum[R];
+    OMLX_UNROLL for (int j = 0; j < NW * R; j++) {
+      accum[j] = 0;
+    }
+    OMLX_UNROLL for (int r = 0; r < R; r++) {
+      sum[r] = 0;
+    }
+    OMLX_UNROLL for (int i = 0; i < VALUES_PER_THREAD; i += 4) {
+      float4 v[R];
+      OMLX_UNROLL for (int r = 0; r < R; r++) {
+        const device T* xr = x + r * x_step + i;
+        if (BITS == 4) {
+          sum[r] += float(xr[0]) + float(xr[1]) + float(xr[2]) + float(xr[3]);
+          v[r] = float4(xr[0], xr[1] / 16.0f, xr[2] / 256.0f, xr[3] / 4096.0f);
+        } else {
+          sum[r] += xr[0];
+          sum[r] += xr[1];
+          sum[r] += xr[2];
+          sum[r] += xr[3];
+          v[r] = float4(xr[0], xr[1], xr[2], xr[3]);
+        }
+      }
+      OMLX_UNROLL for (int row = 0; row < NW; row++) {
+        const device uint8_t* wl =
+            row < NA ? wa + row * in_vec_size_w : wb + (row - NA) * in_vec_size_w;
+        if (BITS == 4) {
+          const uint packed = ((const device uint16_t*)wl)[i / 4];
+          const float w0 = packed & 0x000f;
+          const float w1 = packed & 0x00f0;
+          const float w2 = packed & 0x0f00;
+          const float w3 = packed & 0xf000;
+          OMLX_UNROLL for (int r = 0; r < R; r++) {
+            accum[row * R + r] +=
+                (v[r].x * w0 + v[r].y * w1 + v[r].z * w2 + v[r].w * w3);
+          }
+        } else {
+          const float w0 = wl[i];
+          const float w1 = wl[i + 1];
+          const float w2 = wl[i + 2];
+          const float w3 = wl[i + 3];
+          OMLX_UNROLL for (int r = 0; r < R; r++) {
+            accum[row * R + r] += v[r].x * w0;
+            accum[row * R + r] += v[r].y * w1;
+            accum[row * R + r] += v[r].z * w2;
+            accum[row * R + r] += v[r].w * w3;
+          }
+        }
+      }
+    }
+    OMLX_UNROLL for (int row = 0; row < NW; row++) {
+      const bool a = row < NA;
+      const int g = (a ? row : row - NA) * in_vec_size_g;
+      const float s = (a ? sa : sb)[g];
+      const float b = (a ? ba : bb)[g];
+      OMLX_UNROLL for (int r = 0; r < R; r++) {
+        total[row * R + r] += s * accum[row * R + r] + sum[r] * b;
+      }
+    }
+    wa += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+    wb += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+    sa += BLOCK_SIZE / GS;
+    ba += BLOCK_SIZE / GS;
+    sb += BLOCK_SIZE / GS;
+    bb += BLOCK_SIZE / GS;
+    x += BLOCK_SIZE;
+  }
+  OMLX_UNROLL for (int row = 0; row < NW; row++) {
+    OMLX_UNROLL for (int r = 0; r < R; r++) {
+      result[r * NW + row] = simd_sum(total[row * R + r]);
+    }
+  }
+}
+"""
+
 _COMMON = r"""
 using namespace metal;
 
@@ -610,6 +730,103 @@ _DOWN_WINDOW_HEAD = r"""
     const auto y = y_row;
 """
 
+# Paired verify window: the grid of the window variant, but a threadgroup
+# whose row is the 1st, 3rd, ... of the window to select its expert also
+# serves the next row that selects it, and that row's own threadgroup returns.
+# The shared expert, selected by every row, pairs adjacent rows.
+_GATE_UP_PAIRED = r"""
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    constexpr int ROWS = NSG * RPS;
+    constexpr int YW = TOPK * NI + NS + 1;
+    const int window_row = int(threadgroup_position_in_grid.y) % M;
+    int b = int(threadgroup_position_in_grid.y) / M;
+    if (window_row >= LIVE_ROWS) {
+      return;
+    }
+    const device T* x_row = x + window_row * K;
+    device T* y_row = y + window_row * YW;
+    if (b == 0) {
+      if (simd_gid == 0) {
+        float value[1];
+        gt::qmv_rows<T, K, 1, 0>(
+            (const device uint8_t*)g_w, g_s, g_b, 0,
+            (const device uint8_t*)g_w, g_s, g_b, 0,
+            x_row, simd_lid, value);
+        if (simd_lid == 0) {
+          y_row[TOPK * NI + NS] = static_cast<T>(value[0]);
+        }
+      }
+      return;
+    }
+    b -= 1;
+    const bool shared = b < NS / ROWS;
+    int slot = TOPK;
+    int next_row = LIVE_ROWS;
+    int next_slot = TOPK;
+    uint expert = 0;
+    if (shared) {
+      if (window_row % 2 != 0) {
+        return;
+      }
+      next_row = window_row + 1;
+    } else {
+      b -= NS / ROWS;
+      slot = b / (NI / ROWS);
+      b %= NI / ROWS;
+      expert = rhs[window_row * TOPK + slot];
+      uint users = 0;
+      for (int p = int(simd_lid); p < LIVE_ROWS * TOPK; p += 32) {
+        users |= uint(rhs[p] == expert) << (p / TOPK);
+      }
+      users = simd_or(users);
+      if (popcount(users & ((1u << window_row) - 1u)) % 2 != 0) {
+        return;
+      }
+      users = (users >> window_row) >> 1;
+      if (users != 0) {
+        next_row = window_row + 1 + int(ctz(users));
+        const bool hit =
+            int(simd_lid) < TOPK && rhs[next_row * TOPK + int(simd_lid)] == expert;
+        next_slot = int(simd_or(hit ? simd_lid : 0u));
+      }
+    }
+    const int out_row = b * ROWS + int(simd_gid) * RPS;
+    const bool paired = next_row < LIVE_ROWS;
+    const int x_step = (next_row - window_row) * K;
+    float result[4 * RPS];
+    if (shared) {
+      const auto wa = (const device uint8_t*)sg_w;
+      const auto wb = (const device uint8_t*)su_w;
+      if (paired) {
+        st::qmv_pair_rows<T, K, RPS, RPS, 2>(
+            wa, sg_s, sg_b, out_row, wb, su_s, su_b, out_row,
+            x_row, x_step, simd_lid, result);
+      } else {
+        st::qmv_pair_rows<T, K, RPS, RPS, 1>(
+            wa, sg_s, sg_b, out_row, wb, su_s, su_b, out_row,
+            x_row, 0, simd_lid, result);
+      }
+    } else {
+      const auto we = (const device uint8_t*)w;
+      const size_t gate_row = size_t(expert) * (2 * NI) + out_row;
+      if (paired) {
+        rt::qmv_pair_rows<T, K, RPS, RPS, 2>(
+            we, scales, biases, gate_row, we, scales, biases, gate_row + NI,
+            x_row, x_step, simd_lid, result);
+      } else {
+        rt::qmv_pair_rows<T, K, RPS, RPS, 1>(
+            we, scales, biases, gate_row, we, scales, biases, gate_row + NI,
+            x_row, 0, simd_lid, result);
+      }
+    }
+    swiglu_store<T, RPS>(result, y_row + slot * NI + out_row, simd_lid);
+    if (paired) {
+      swiglu_store<T, RPS>(
+          result + 2 * RPS, y + next_row * YW + next_slot * NI + out_row, simd_lid);
+    }
+"""
+
 # Gate+up with the softmax + top-k folded in, for one-token decode (M = 1)
 # and verify windows alike: threadgroup y = block * M + window_row serves row
 # window_row with the blocks above, whose first block also selects that
@@ -655,7 +872,11 @@ _GATE_UP_TOPK_ROUTED = _GATE_UP_ROUTED.replace(
 )
 
 
-def _format_header(namespace: str, fmt: _Format) -> str:
+def _pairs(fmt: _Format) -> bool:
+    return fmt.mode == "affine" and fmt.fast and fmt.bits in (4, 8)
+
+
+def _format_header(namespace: str, fmt: _Format, rows: str = _ROWS) -> str:
     if fmt.mode == "mxfp8":
         body = _MXFP8_ROWS.replace("__FAST__", "1" if fmt.fast else "0")
         return f"namespace {namespace} {{\n{body}\n}}  // namespace {namespace}\n"
@@ -668,7 +889,7 @@ def _format_header(namespace: str, fmt: _Format) -> str:
         .replace("__GS__", str(fmt.group_size))
         .replace("__FAST__", "1" if fmt.fast else "0")
     )
-    return f"namespace {namespace} {{\n{header}\n{_ROWS}\n}}  // namespace {namespace}\n"
+    return f"namespace {namespace} {{\n{header}\n{rows}\n}}  // namespace {namespace}\n"
 
 
 def _name(fmt: _Format) -> str:
@@ -774,6 +995,35 @@ def _down_window_kernel(routed: _Format, shared: _Format):
         output_names=["y"],
         header=header,
         source=_DOWN_WINDOW_HEAD + _DOWN_SHARED_ROWS + tail + "    }\n",
+    )
+
+
+@cache
+def _gate_up_paired_kernel(routed: _Format, shared: _Format, gate: _Format):
+    """``_gate_up_window_kernel`` that decodes the weights of an expert once
+    for every two rows selecting it."""
+    launch = {
+        "name": (
+            f"omlx_qwen35_moe_gate_up_paired_{_name(routed)}"
+            f"_shared_{_name(shared)}_gate_{_name(gate)}"
+        ),
+        "input_names": [
+            "x", "w", "scales", "biases", "rhs",
+            "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
+        ],
+        "output_names": ["y"],
+        "header": (
+            _COMMON
+            + _format_header("rt", routed, _PAIR_ROWS)
+            + _format_header("st", shared, _PAIR_ROWS)
+            + _format_header("gt", gate)
+        ),
+    }
+    return live_rows.kernel(
+        source=_GATE_UP_PAIRED.replace("LIVE_ROWS", "M"),
+        live_source=_GATE_UP_PAIRED.replace("LIVE_ROWS", "int(live_row_count[0])"),
+        rows=live_rows.template_rows("M"),
+        **launch,
     )
 
 
@@ -898,6 +1148,7 @@ class _Plan(NamedTuple):
     router_logits: object = None  # qwen35_moe_router.router_gemv launcher
     window_gate_up_kernel: object = None  # verify-window launches (fold)
     window_down_kernel: object = None
+    paired_gate_up_kernel: object = None  # gate+up for wide windows (_pairs formats)
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
@@ -1099,6 +1350,11 @@ def _build_plan(block) -> _Plan | None:
         shared_down_operands=shared_down,
         window_gate_up_kernel=_gate_up_window_kernel(gu_fmt, sgu_fmt, g_fmt),
         window_down_kernel=_down_window_kernel(d_fmt, sd_fmt),
+        paired_gate_up_kernel=(
+            _gate_up_paired_kernel(gu_fmt, sgu_fmt, g_fmt)
+            if _pairs(gu_fmt) and _pairs(sgu_fmt)
+            else None
+        ),
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
@@ -1159,10 +1415,8 @@ def routed_decode(plan: _Plan, x, indices, scores, shared=None, gate=None):
 
 
 def _topk_folds(plan: _Plan, logits) -> bool:
-    return (
-        plan.topk_kernel is not None
-        and logits.size // logits.shape[-1] <= _TOPK_FOLD_MAX_ROWS
-        and softmax_topk_eligible(logits)
+    return plan.topk_kernel is not None and softmax_topk_eligible(
+        logits, _TOPK_FOLD_MAX_ROWS
     )
 
 
@@ -1206,7 +1460,13 @@ def routed_window(plan: _Plan, x, indices, scores):
     ``indices`` / ``scores`` [M, top-k]) in the same two launches: row r
     runs the one-token arithmetic on its own routing. Needs a folded plan."""
     rows = x.shape[0]
-    h = plan.window_gate_up_kernel(
+    paired = (
+        is_m3_ultra()
+        and rows >= _G15D_PAIR_MIN_ROWS
+        and plan.paired_gate_up_kernel is not None
+    )
+    kernel = plan.paired_gate_up_kernel if paired else plan.window_gate_up_kernel
+    h = kernel(
         inputs=[x, *plan.gate_up_operands, indices, *plan.shared_gate_up_operands],
         template=plan.gate_up_template + [("M", rows)],
         grid=(32, plan.gate_up_grid[1] * rows, 1),

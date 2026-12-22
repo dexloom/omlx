@@ -19,6 +19,7 @@ import mlx.core as mx
 
 from .m5_gather_qmm import fused_gate_up_activation
 from .m5_gather_qmm_a8 import try_routed_a8
+from .moe_ragged_qmm import expert_tiles, ragged_qmm, supports
 from .moe_routes import sort_routes
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,21 @@ def _native_switch_weighted_sum(
         idx = mx.stop_gradient(idx)
 
     gate_up = getattr(switch_mlp, "gate_up_proj", None)
+    if (
+        gate_up is not None
+        and not switch_mlp.training
+        and supports(gate_up, x.dtype)
+        and supports(switch_mlp.down_proj, x.dtype)
+    ):
+        tiles = expert_tiles(idx, gate_up.weight.shape[0])
+        x_gate, x_up = mx.split(ragged_qmm(gate_up, x_tok, row_map, tiles), 2, axis=-1)
+        x_act = switch_mlp.activation(x_up, x_gate)
+        x_down = ragged_qmm(switch_mlp.down_proj, x_act, mx.arange(idx.size), tiles)
+        return weighted_sum(
+            x_down,
+            mx.contiguous(inv_order.astype(mx.uint32)),
+            mx.contiguous(scores.astype(mx.float32)),
+        )
     x_act = None
     if gate_up is not None:
         if not switch_mlp.training:
